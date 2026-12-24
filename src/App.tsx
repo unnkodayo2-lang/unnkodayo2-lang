@@ -64,13 +64,20 @@ const INITIAL_HUD: HudSnapshot = {
   playerYaw: 0,
   crashCount: 0,
   maxSpeedKmh: 0,
-  courseName: '東京環状ループ (標準)',
-  courseLengthKm: 3.6,
+  courseName: '東京環状ループ (高架)',
+  courseLengthKm: 3.4,
   courseSource: 'builtin',
+  courseKind: 'expressway',
   courseClosed: true,
   lapCount: 1,
   trafficActive: 56,
   curveRadiusM: 0,
+  targetFps: 60,
+  resolution: '2k',
+  playerY: 0,
+  elevationM: 0,
+  slopePct: 0,
+  elevationSpanM: 22,
 };
 
 const INITIAL_MINIMAP: MinimapSnapshot = {
@@ -83,6 +90,8 @@ const INITIAL_MINIMAP: MinimapSnapshot = {
   policeZ: 0,
   trackPoints: [],
   trackClosed: true,
+  minY: 0,
+  maxY: 22,
   bounds: { minX: -500, maxX: 500, minZ: -650, maxZ: 650 },
 };
 
@@ -268,6 +277,7 @@ export default function App() {
             onToggleOpen={() => setDockOpen((v) => !v)}
             onChange={updateSettings}
             onWarp={(t) => engineRef.current?.warpTo(t)}
+            onSelectCourse={(k) => engineRef.current?.loadBuiltinCourse(k)}
             onOpenMaps={() => setMapsOpen(true)}
             onReset={() => engineRef.current?.repairAndReset()}
           />

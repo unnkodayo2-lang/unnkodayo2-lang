@@ -379,20 +379,72 @@ export function createSkyDomeTexture(timeOfDay: TimeOfDayKey): THREE.CanvasTextu
     ctx.fillStyle = sg;
     ctx.fillRect(550, 90, 300, 300);
   } else {
-    for (let i = 0; i < 280; i++) {
-      const a = 0.2 + rand() * 0.75;
+    for (let i = 0; i < 420; i++) {
+      const a = 0.16 + rand() * 0.68;
+      const sx = rand() * 1024;
+      const sy = rand() * 228;
+      const r = rand() < 0.88 ? 0.55 : 0.9;
       ctx.fillStyle = `rgba(241,245,249,${a})`;
-      const s = rand() < 0.85 ? 1.3 : 2.1;
-      ctx.fillRect(rand() * 1024, rand() * 230, s, s);
+      ctx.beginPath();
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+      ctx.fill();
     }
     // Distant city glow band at horizon
-    const hg = ctx.createLinearGradient(0, 224, 0, 260);
+    const hg = ctx.createLinearGradient(0, 210, 0, 265);
     hg.addColorStop(0, 'rgba(56,110,170,0)');
-    hg.addColorStop(0.6, 'rgba(245,158,66,0.12)');
+    hg.addColorStop(0.55, 'rgba(84,125,180,0.16)');
+    hg.addColorStop(0.8, 'rgba(245,158,66,0.15)');
     hg.addColorStop(1, 'rgba(15,23,42,0)');
     ctx.fillStyle = hg;
-    ctx.fillRect(0, 224, 1024, 36);
+    ctx.fillRect(0, 210, 1024, 55);
   }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
+ * Smooth radial-feathered alpha texture for photorealistic ground-projected headlight beams
+ * (eliminates hard cone edges at dusk/night).
+ */
+export function createHeadlightBeamTexture(): THREE.CanvasTexture {
+  const w = 256;
+  const h = 512;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d')!;
+  ctx.clearRect(0, 0, w, h);
+
+  // Build soft longitudinal falloff (bottom = lens, top = far road)
+  const grad = ctx.createRadialGradient(w * 0.5, h * 0.94, 4, w * 0.5, h * 0.58, h * 0.52);
+  grad.addColorStop(0.0, 'rgba(255,250,235,0.95)');
+  grad.addColorStop(0.18, 'rgba(245,248,255,0.52)');
+  grad.addColorStop(0.48, 'rgba(220,235,255,0.20)');
+  grad.addColorStop(0.8, 'rgba(195,220,255,0.05)');
+  grad.addColorStop(1.0, 'rgba(195,220,255,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  // Soft lateral Gaussian taper so side edges never clip abruptly
+  ctx.globalCompositeOperation = 'destination-in';
+  const sideMask = ctx.createLinearGradient(0, 0, w, 0);
+  sideMask.addColorStop(0.0, 'rgba(255,255,255,0)');
+  sideMask.addColorStop(0.22, 'rgba(255,255,255,0.75)');
+  sideMask.addColorStop(0.5, 'rgba(255,255,255,1)');
+  sideMask.addColorStop(0.78, 'rgba(255,255,255,0.75)');
+  sideMask.addColorStop(1.0, 'rgba(255,255,255,0)');
+  ctx.fillStyle = sideMask;
+  ctx.fillRect(0, 0, w, h);
+
+  const farMask = ctx.createLinearGradient(0, 0, 0, h);
+  farMask.addColorStop(0.0, 'rgba(255,255,255,0)');
+  farMask.addColorStop(0.35, 'rgba(255,255,255,0.55)');
+  farMask.addColorStop(0.85, 'rgba(255,255,255,1)');
+  farMask.addColorStop(1.0, 'rgba(255,255,255,0)');
+  ctx.fillStyle = farMask;
+  ctx.fillRect(0, 0, w, h);
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -746,3 +798,205 @@ export function createLaneNumberTexture(numStr: string, subStr: string, aniso = 
   tex.anisotropy = aniso;
   return tex;
 }
+
+/**
+ * Photorealistic equirectangular sky dome texture fed into PMREMGenerator so metallic
+ * clearcoat car paint reflects realistic sky gradients, sun disc, clouds, and warm horizon bounce.
+ */
+export function createSkyEnvTexture(mode: TimeOfDayKey): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(512, 256);
+  const g = ctx.createLinearGradient(0, 0, 0, 256);
+  if (mode === 'day') {
+    g.addColorStop(0.0, '#1e508e');
+    g.addColorStop(0.28, '#4f8ec9');
+    g.addColorStop(0.46, '#a9cde8');
+    g.addColorStop(0.51, '#e6eef4');
+    g.addColorStop(0.58, '#475569');
+    g.addColorStop(1.0, '#1f2937');
+  } else if (mode === 'evening') {
+    g.addColorStop(0.0, '#17203d');
+    g.addColorStop(0.24, '#4c3259');
+    g.addColorStop(0.42, '#c8604a');
+    g.addColorStop(0.5, '#ffbb76');
+    g.addColorStop(0.56, '#3b2c32');
+    g.addColorStop(1.0, '#141118');
+  } else {
+    g.addColorStop(0.0, '#02050d');
+    g.addColorStop(0.32, '#071124');
+    g.addColorStop(0.48, '#172b4a');
+    g.addColorStop(0.53, '#0b121e');
+    g.addColorStop(1.0, '#03060c');
+  }
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 512, 256);
+
+  // Wispy specular cloud bands for realistic reflections across car hoods
+  if (mode !== 'night') {
+    let s = mode === 'day' ? 11 : 23;
+    const rnd = () => {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
+    for (let i = 0; i < 36; i++) {
+      const x = rnd() * 512;
+      const y = 30 + rnd() * 88;
+      const rx = 28 + rnd() * 76;
+      const ry = 4 + rnd() * 12;
+      const cg = ctx.createRadialGradient(x, y, 2, x, y, rx);
+      cg.addColorStop(0, mode === 'evening' ? 'rgba(255,186,120,0.42)' : 'rgba(255,255,255,0.48)');
+      cg.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.save();
+      ctx.scale(1, ry / rx);
+      ctx.fillStyle = cg;
+      ctx.beginPath();
+      ctx.arc(x, (y * rx) / ry, rx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // Sun / City horizon bloom lobe
+  const sx = mode === 'evening' ? 360 : 310;
+  const sy = mode === 'evening' ? 118 : mode === 'night' ? 122 : 70;
+  const sr = mode === 'night' ? 75 : 54;
+  const sunGrad = ctx.createRadialGradient(sx, sy, 2, sx, sy, sr);
+  if (mode === 'day') {
+    sunGrad.addColorStop(0, 'rgba(255,252,238,1.0)');
+    sunGrad.addColorStop(0.25, 'rgba(255,244,210,0.75)');
+    sunGrad.addColorStop(1, 'rgba(255,240,200,0)');
+  } else if (mode === 'evening') {
+    sunGrad.addColorStop(0, 'rgba(255,240,200,1.0)');
+    sunGrad.addColorStop(0.32, 'rgba(255,148,70,0.72)');
+    sunGrad.addColorStop(1, 'rgba(255,110,60,0)');
+  } else {
+    // Subtle Tokyo warm sodium/blue neon city bounce
+    sunGrad.addColorStop(0, 'rgba(255,190,115,0.38)');
+    sunGrad.addColorStop(0.5, 'rgba(80,145,255,0.18)');
+    sunGrad.addColorStop(1, 'rgba(20,40,80,0)');
+  }
+  ctx.fillStyle = sunGrad;
+  ctx.beginPath();
+  ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+  ctx.fill();
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.mapping = THREE.EquirectangularReflectionMapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+export function createSidewalkTexture(aniso = 4): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(256, 256);
+  ctx.fillStyle = '#9aa3ad';
+  ctx.fillRect(0, 0, 256, 256);
+  // Concrete paving slabs
+  ctx.strokeStyle = 'rgba(55,65,81,0.38)';
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 256; i += 64) {
+    ctx.beginPath();
+    ctx.moveTo(i, 0);
+    ctx.lineTo(i, 256);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(0, i);
+    ctx.lineTo(256, i);
+    ctx.stroke();
+  }
+  // Yellow tactile paving strip (点字ブロック) running along curb side
+  ctx.fillStyle = '#e6b800';
+  ctx.fillRect(22, 0, 16, 256);
+  ctx.fillStyle = 'rgba(120,85,0,0.35)';
+  for (let y = 8; y < 256; y += 16) {
+    ctx.fillRect(24, y, 4, 4);
+    ctx.fillRect(32, y, 4, 4);
+  }
+  return finalizeColorTex(c, 1, 1, aniso);
+}
+
+export function createCrosswalkTexture(aniso = 4): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(512, 128);
+  ctx.clearRect(0, 0, 512, 128);
+  ctx.fillStyle = 'rgba(241,245,249,0.9)';
+  const stripes = 9;
+  const sw = 512 / (stripes * 2);
+  for (let i = 0; i < stripes; i++) {
+    ctx.fillRect(i * sw * 2 + sw * 0.4, 8, sw * 1.15, 112);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.min(4, aniso);
+  return tex;
+}
+
+export function createTrafficSignalTexture(active: 'green' | 'amber' | 'red' = 'green'): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(256, 96);
+  ctx.fillStyle = '#1e242b';
+  ctx.fillRect(0, 0, 256, 96);
+  ctx.strokeStyle = '#475569';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(2, 2, 252, 92);
+
+  const lamps: Array<{ x: number; on: boolean; col: string; offCol: string }> = [
+    { x: 52, on: active === 'green', col: '#22f2b4', offCol: '#14302a' },
+    { x: 128, on: active === 'amber', col: '#fbbf24', offCol: '#382a10' },
+    { x: 204, on: active === 'red', col: '#ef4444', offCol: '#381515' },
+  ];
+  lamps.forEach((l) => {
+    ctx.fillStyle = l.on ? l.col : l.offCol;
+    ctx.beginPath();
+    ctx.arc(l.x, 48, 26, 0, Math.PI * 2);
+    ctx.fill();
+  });
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+export function createShopfrontTexture(seedIdx: number, nightMode: boolean): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(256, 512);
+  const palettes = [
+    { wall: '#c7c2ba', trim: '#524b44', sign: '#1d4ed8' },
+    { wall: '#cfd6dc', trim: '#3f4954', sign: '#b91c1c' },
+    { wall: '#d6ccb8', trim: '#5c5346', sign: '#0f766e' },
+    { wall: '#bcc4ce', trim: '#364152', sign: '#a16207' },
+  ];
+  const p = palettes[seedIdx % palettes.length];
+  ctx.fillStyle = nightMode ? '#1e2530' : p.wall;
+  ctx.fillRect(0, 0, 256, 512);
+
+  // Ground-floor glowing retail storefront band
+  ctx.fillStyle = nightMode ? '#3b3224' : '#334155';
+  ctx.fillRect(0, 410, 256, 102);
+  ctx.fillStyle = p.sign;
+  ctx.fillRect(0, 386, 256, 26);
+  ctx.fillStyle = nightMode ? '#fde68a' : '#fef3c7';
+  ctx.fillRect(18, 424, 96, 66);
+  ctx.fillRect(142, 424, 96, 66);
+
+  // Upper residential / office windows
+  let s = 300 + seedIdx * 97;
+  const rnd = () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+  for (let row = 0; row < 6; row++) {
+    const wy = 24 + row * 56;
+    for (let col = 0; col < 4; col++) {
+      const wx = 18 + col * 58;
+      if (nightMode) {
+        const lit = rnd() > 0.45;
+        ctx.fillStyle = lit ? (rnd() > 0.5 ? '#fde68a' : '#bae6fd') : '#0f172a';
+      } else {
+        ctx.fillStyle = '#334b63';
+      }
+      ctx.fillRect(wx, wy, 40, 34);
+      ctx.strokeStyle = p.trim;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(wx, wy, 40, 34);
+    }
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+

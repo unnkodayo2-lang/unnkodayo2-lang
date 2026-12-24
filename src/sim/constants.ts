@@ -223,6 +223,22 @@ export const ROAD_SURFACES: Record<
   ice: { name: 'アイスバーン', mu: 0.22, roughness: 0.18, metalness: 0.34 },
 };
 
+export const RESOLUTION_OPTIONS: ReadonlyArray<{ key: '1k' | '2k' | '4k' | '8k'; label: string; width: number; height: number }> = [
+  { key: '1k', label: '1K', width: 1280, height: 720 },
+  { key: '2k', label: '2K', width: 2560, height: 1440 },
+  { key: '4k', label: '4K', width: 3840, height: 2160 },
+  { key: '8k', label: '8K', width: 7680, height: 4320 },
+] as const;
+
+export const FPS_LIMIT_OPTIONS: ReadonlyArray<{ value: 24 | 30 | 60 | 120 | 240 | 0; label: string }> = [
+  { value: 24, label: '24' },
+  { value: 30, label: '30' },
+  { value: 60, label: '60' },
+  { value: 120, label: '120' },
+  { value: 240, label: '240' },
+  { value: 0, label: '無制限' },
+] as const;
+
 export const DEFAULT_SETTINGS: SimSettings = {
   vehicleKey: 'sedan',
   power: 1.0,
@@ -235,6 +251,7 @@ export const DEFAULT_SETTINGS: SimSettings = {
   mode3d: true,
   cameraMode: 'follow',
   graphicsQuality: 'high',
+  resolution: '2k',
   targetFps: 60,
   autoCruise: false,
   sirenOn: false,
@@ -246,6 +263,7 @@ export const DEFAULT_SETTINGS: SimSettings = {
   acc: true,
   bsm: true,
   mcb: true,
+  pileupPrevention: true,
   belt: true,
   airbag: true,
   policeChase: false,

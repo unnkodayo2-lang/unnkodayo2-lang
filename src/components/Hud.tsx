@@ -44,6 +44,7 @@ const SAFETY_BTNS: Array<{ key: SafetyKey; label: string }> = [
   { key: 'acc', label: 'ACC' },
   { key: 'bsm', label: 'BSM' },
   { key: 'mcb', label: 'MCB' },
+  { key: 'pileupPrevention', label: '事故防止' },
   { key: 'belt', label: 'BELT' },
   { key: 'airbag', label: 'SRS' },
   { key: 'policeChase', label: '追跡' },
@@ -54,6 +55,22 @@ const CAM_LABELS: Record<CameraModeKey, string> = {
   cockpit: '車内',
   orbit: '自由',
 };
+
+function elevationColor(t: number): string {
+  const c = Math.max(0, Math.min(1, t));
+  if (c < 0.5) {
+    const k = c * 2;
+    const r = Math.round(56 + (56 - 56) * k);
+    const g = Math.round(189 + (214 - 189) * k);
+    const b = Math.round(248 + (160 - 248) * k);
+    return `rgb(${r},${g},${b})`;
+  }
+  const k = (c - 0.5) * 2;
+  const r = Math.round(56 + (245 - 56) * k);
+  const g = Math.round(214 + (158 - 214) * k);
+  const b = Math.round(160 + (11 - 160) * k);
+  return `rgb(${r},${g},${b})`;
+}
 
 export function Hud({
   snap,
@@ -81,12 +98,12 @@ export function Hud({
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
 
-    // Subtle deep navy motorsport map background
-    ctx.fillStyle = 'rgba(7, 12, 22, 0.94)';
+    // Subtle deep slate telemetry radar background
+    ctx.fillStyle = 'rgba(6, 10, 18, 0.94)';
     ctx.fillRect(0, 0, w, h);
 
-    // Faint grid hairlines
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+    // Faint crosshair grid
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.09)';
     ctx.lineWidth = 1;
     for (let g = 1; g < 4; g++) {
       ctx.beginPath();
@@ -99,9 +116,10 @@ export function Hud({
       ctx.stroke();
     }
 
-    const { bounds, trackPoints, trackClosed } = minimap;
+    const { bounds, trackPoints, trackClosed, minY, maxY } = minimap;
     const spanX = Math.max(80, bounds.maxX - bounds.minX);
     const spanZ = Math.max(80, bounds.maxZ - bounds.minZ);
+    const spanY = Math.max(1, maxY - minY);
     const pad = 16;
     const scale = Math.min((w - pad * 2) / spanX, (h - pad * 2) / spanZ);
     const cx = (bounds.minX + bounds.maxX) * 0.5;
@@ -110,8 +128,8 @@ export function Hud({
     const toY = (z: number) => h * 0.5 + (z - cz) * scale;
 
     if (trackPoints.length > 1) {
-      // Outer viaduct silhouette
-      ctx.strokeStyle = 'rgba(100, 116, 139, 0.5)';
+      // Road bed outline
+      ctx.strokeStyle = 'rgba(71, 85, 105, 0.55)';
       ctx.lineWidth = 6.5;
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
@@ -123,23 +141,32 @@ export function Hud({
       if (trackClosed) ctx.closePath();
       ctx.stroke();
 
-      // Inner luminous centerline
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.42)';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      trackPoints.forEach((p, idx) => {
-        if (idx === 0) ctx.moveTo(toX(p.x), toY(p.z));
-        else ctx.lineTo(toX(p.x), toY(p.z));
-      });
-      if (trackClosed) ctx.closePath();
-      ctx.stroke();
+      // Elevation-colored centerline segments
+      ctx.lineWidth = 2.0;
+      const n = trackPoints.length;
+      const segLimit = trackClosed ? n : n - 1;
+      for (let i = 0; i < segLimit; i++) {
+        const a = trackPoints[i];
+        const b = trackPoints[(i + 1) % n];
+        const avgY = ((a.y ?? 0) + (b.y ?? 0)) * 0.5;
+        ctx.strokeStyle = spanY > 3 ? elevationColor((avgY - minY) / spanY) : 'rgba(56, 189, 248, 0.65)';
+        ctx.beginPath();
+        ctx.moveTo(toX(a.x), toY(a.z));
+        ctx.lineTo(toX(b.x), toY(b.z));
+        ctx.stroke();
+      }
     }
 
-    // Traffic dots
-    ctx.fillStyle = 'rgba(226, 232, 240, 0.78)';
+    // Traffic dots (amber/red when hazard flashing or braking hard)
     for (let i = 0; i < minimap.traffic.length; i++) {
       const t = minimap.traffic[i];
-      ctx.fillRect(toX(t.x) - 1.25, toY(t.z) - 1.25, 2.5, 2.5);
+      if (t.isHazard) {
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillRect(toX(t.x) - 2, toY(t.z) - 2, 4, 4);
+      } else {
+        ctx.fillStyle = 'rgba(226, 232, 240, 0.78)';
+        ctx.fillRect(toX(t.x) - 1.2, toY(t.z) - 1.2, 2.4, 2.4);
+      }
     }
 
     // Police indicator
@@ -153,12 +180,11 @@ export function Hud({
     // Rotated player directional chevron
     const px = toX(minimap.playerX);
     const py = toY(minimap.playerZ);
-    // Engine forward vector is (-sin(yaw), -cos(yaw)); map screen +Y is +Z, so angle from (0,-1) is -yaw
     ctx.save();
     ctx.translate(px, py);
     ctx.rotate(-minimap.playerYaw);
     ctx.fillStyle = '#38bdf8';
-    ctx.strokeStyle = '#070c16';
+    ctx.strokeStyle = '#060a12';
     ctx.lineWidth = 1.2;
     ctx.beginPath();
     ctx.moveTo(0, -6.5);
@@ -176,107 +202,159 @@ export function Hud({
   const arcOffset = arcLen * (1 - rpmRatio);
   const dmgColor =
     snap.damage > 60 ? 'text-red-400' : snap.damage > 25 ? 'text-amber-300' : 'text-emerald-300';
+  const slopeSign = snap.slopePct > 0.05 ? '+' : '';
+  const roadBadgeLabel =
+    snap.courseSource === 'google_maps'
+      ? snap.courseKind === 'local'
+        ? '実一般道'
+        : '実高速'
+      : snap.courseKind === 'local'
+        ? '一般道'
+        : '高架';
+  const roadBadgeClass =
+    snap.courseKind === 'local'
+      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40'
+      : 'bg-sky-500/20 text-sky-300 border-sky-400/40';
+  const fpsLabel = snap.targetFps === 0 ? 'MAX' : `${snap.targetFps}`;
 
   return (
     <div
       className="fixed inset-0 z-20 pointer-events-none select-none flex flex-col justify-between"
       style={{
-        paddingTop: 'max(0.75rem, env(safe-area-inset-top))',
-        paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))',
-        paddingLeft: 'max(0.75rem, env(safe-area-inset-left))',
-        paddingRight: 'max(0.75rem, env(safe-area-inset-right))',
+        paddingTop: 'max(0.65rem, env(safe-area-inset-top))',
+        paddingBottom: 'max(0.65rem, env(safe-area-inset-bottom))',
+        paddingLeft: 'max(0.65rem, env(safe-area-inset-left))',
+        paddingRight: 'max(0.65rem, env(safe-area-inset-right))',
       }}
     >
       {/* Top Bar */}
-      <div className="flex items-start justify-between gap-2.5">
-        {/* Top-left course & lane readout */}
-        <div className="hud-surface-strong rounded-lg px-3 py-2 flex items-center gap-2.5 border border-slate-600/45 max-w-[270px]">
+      <div className="flex items-start justify-between gap-2">
+        {/* Top-left refined course & elevation card */}
+        <div className="hud-surface-strong rounded-lg px-2.5 py-1.5 flex items-center gap-2 border border-slate-500/35 max-w-[290px]">
           <BrandLogoSvg className="w-5 h-5 shrink-0" />
           <div className="min-w-0 leading-tight">
             <div className="flex items-center gap-1.5">
               <span className="text-[11px] font-bold text-slate-100 truncate">
                 {snap.courseName}
               </span>
-              {snap.courseSource === 'google_maps' && (
-                <span className="text-[9px] font-mono px-1 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-400/40 shrink-0">
-                  実道路
-                </span>
-              )}
+              <span
+                className={`text-[9px] font-mono px-1 py-0.5 rounded border shrink-0 ${roadBadgeClass}`}
+              >
+                {roadBadgeLabel}
+              </span>
             </div>
             <div className="flex items-center gap-2 text-[10px] font-mono text-slate-400 tabular-nums mt-0.5">
               <span className="text-sky-300">{snap.courseLengthKm.toFixed(1)}km</span>
-              {snap.courseClosed && <span>LAP {snap.lapCount}</span>}
+              {snap.courseClosed && <span>L{snap.lapCount}</span>}
+              {snap.elevationSpanM > 1 && (
+                <span className="text-emerald-300/90">高低差{snap.elevationSpanM}m</span>
+              )}
               {snap.curveRadiusM > 0 && snap.curveRadiusM < 450 && (
                 <span className="text-amber-300">R{snap.curveRadiusM}</span>
               )}
-              <span className="truncate text-slate-300/80 hidden sm:inline">{snap.zoneName}</span>
             </div>
           </div>
         </div>
 
         {/* Top-center active safety toggles */}
-        <div className="hidden xl:flex items-center gap-0.5 hud-surface rounded-lg px-1.5 py-1 border border-slate-600/35 pointer-events-auto">
-          <ShieldIconSvg className="w-3.5 h-3.5 text-slate-400 ml-1 mr-1" />
-          {SAFETY_BTNS.map(({ key, label }) => {
-            const on = Boolean(settings[key]);
-            const triggered =
-              (key === 'aeb' && snap.activeFlags.aeb) ||
-              (key === 'abs' && snap.activeFlags.abs) ||
-              (key === 'esc' && snap.activeFlags.esc) ||
-              (key === 'lka' && snap.activeFlags.lka) ||
-              (key === 'acc' && snap.activeFlags.acc) ||
-              (key === 'mcb' && snap.mcbLatched);
-            return (
-              <button
-                key={key}
-                type="button"
-                onClick={() => onToggleSafety(key)}
-                className={`px-2 py-1 rounded text-[10px] font-mono font-bold tracking-tight transition cursor-pointer ${
-                  triggered
-                    ? 'bg-red-600 text-white border border-red-300'
-                    : on
-                      ? key === 'policeChase'
-                        ? 'bg-red-500/85 text-white border border-red-300/60'
-                        : 'bg-sky-500/20 text-sky-200 border border-sky-400/45 hover:bg-sky-500/30'
-                      : 'bg-slate-900/70 text-slate-500 border border-slate-700/50 hover:text-slate-200'
-                }`}
+        <div className="hidden xl:flex flex-col items-center gap-1">
+          <div className="flex items-center gap-0.5 hud-surface rounded-lg px-1.5 py-1 border border-slate-500/30 pointer-events-auto">
+            <ShieldIconSvg className="w-3.5 h-3.5 text-slate-400 ml-0.5 mr-1 shrink-0" />
+            {SAFETY_BTNS.map(({ key, label }) => {
+              const on = Boolean(settings[key]);
+              const triggered =
+                (key === 'aeb' && snap.activeFlags.aeb) ||
+                (key === 'abs' && snap.activeFlags.abs) ||
+                (key === 'esc' && snap.activeFlags.esc) ||
+                (key === 'lka' && snap.activeFlags.lka) ||
+                (key === 'acc' && snap.activeFlags.acc) ||
+                (key === 'mcb' && snap.mcbLatched);
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => onToggleSafety(key)}
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold tracking-tight transition cursor-pointer ${
+                    triggered
+                      ? 'bg-red-600 text-white border border-red-300'
+                      : on
+                        ? key === 'policeChase'
+                          ? 'bg-red-500/85 text-white border border-red-300/60'
+                          : key === 'pileupPrevention'
+                            ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/50 hover:bg-emerald-500/30'
+                            : 'bg-sky-500/20 text-sky-200 border border-sky-400/45 hover:bg-sky-500/30'
+                        : 'bg-slate-900/70 text-slate-500 border border-slate-700/50 hover:text-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+          {/* Hairline telemetry strip: FPS / Resolution / Elevation / Grade */}
+          <div className="flex items-center gap-3 hud-surface px-2.5 py-0.5 rounded border border-slate-500/25 text-[10px] font-mono text-slate-300 tabular-nums">
+            <span>
+              <span className="text-slate-500 mr-1">FPS</span>
+              <span className="text-sky-300 font-bold">{snap.fps}</span>
+              <span className="text-slate-500">/{fpsLabel}</span>
+            </span>
+            <span className="text-slate-600">|</span>
+            <span>
+              <span className="text-slate-500 mr-1">画質</span>
+              <span className="text-slate-100 font-bold">{snap.resolution.toUpperCase()}</span>
+            </span>
+            <span className="text-slate-600">|</span>
+            <span>
+              <span className="text-slate-500 mr-1">標高</span>
+              <span className="text-emerald-300 font-bold">{snap.elevationM}m</span>
+            </span>
+            <span className="text-slate-600">|</span>
+            <span>
+              <span className="text-slate-500 mr-1">勾配</span>
+              <span
+                className={
+                  Math.abs(snap.slopePct) >= 4
+                    ? 'text-amber-300 font-bold'
+                    : 'text-slate-200 font-bold'
+                }
               >
-                {label}
-              </button>
-            );
-          })}
+                {slopeSign}
+                {snap.slopePct.toFixed(1)}%
+              </span>
+            </span>
+          </div>
         </div>
 
         {/* Top-right utility buttons */}
-        <div className="flex items-center gap-1.5 pointer-events-auto">
+        <div className="flex items-center gap-1 pointer-events-auto">
           <PWAInstallButton compact />
           <button
             type="button"
             onClick={onToggleMaps}
             title="実道路3Dコース読込"
-            className={`hud-surface-strong rounded-lg px-2.5 py-2 flex items-center gap-1.5 text-xs font-bold border transition cursor-pointer ${
+            className={`hud-surface-strong rounded-lg px-2 py-1.5 flex items-center gap-1 text-[11px] font-bold border transition cursor-pointer ${
               mapsOpen
                 ? 'bg-sky-500/30 border-sky-400 text-sky-100'
-                : 'border-slate-600/45 text-slate-200 hover:bg-slate-800'
+                : 'border-slate-500/35 text-slate-200 hover:bg-slate-800'
             }`}
           >
-            <MapPinIconSvg className="w-4 h-4 text-sky-300" />
-            <span className="hidden sm:inline">実道路コース</span>
+            <MapPinIconSvg className="w-3.5 h-3.5 text-sky-300" />
+            <span className="hidden sm:inline">実道路</span>
           </button>
           <button
             type="button"
             onClick={onCycleCamera}
             title="視点切替"
-            className="hud-surface-strong rounded-lg px-2.5 py-2 flex items-center gap-1.5 text-xs font-bold text-slate-200 hover:bg-slate-800 border border-slate-600/45 transition cursor-pointer"
+            className="hud-surface-strong rounded-lg px-2 py-1.5 flex items-center gap-1 text-[11px] font-bold text-slate-200 hover:bg-slate-800 border border-slate-500/35 transition cursor-pointer"
           >
-            <CameraIconSvg className="w-4 h-4" />
+            <CameraIconSvg className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">{CAM_LABELS[settings.cameraMode]}</span>
           </button>
           <button
             type="button"
             onClick={onCycleTime}
             title="時間帯切替"
-            className="hud-surface-strong rounded-lg p-2 text-slate-200 hover:bg-slate-800 border border-slate-600/45 transition cursor-pointer"
+            className="hud-surface-strong rounded-lg p-1.5 text-slate-200 hover:bg-slate-800 border border-slate-500/35 transition cursor-pointer"
           >
             <SunMoonIconSvg mode={settings.timeOfDay} />
           </button>
@@ -284,10 +362,10 @@ export function Hud({
             type="button"
             onClick={onToggleMute}
             title="消音切替"
-            className={`hud-surface-strong rounded-lg p-2 border transition cursor-pointer ${
+            className={`hud-surface-strong rounded-lg p-1.5 border transition cursor-pointer ${
               settings.muted
                 ? 'border-amber-500/60 text-amber-300'
-                : 'border-slate-600/45 text-slate-200 hover:bg-slate-800'
+                : 'border-slate-500/35 text-slate-200 hover:bg-slate-800'
             }`}
           >
             <VolumeIconSvg muted={settings.muted} />
@@ -296,7 +374,7 @@ export function Hud({
             type="button"
             onClick={onReset}
             title="車体修復・リセット (R)"
-            className="hud-surface-strong rounded-lg p-2 text-slate-200 hover:bg-slate-800 border border-slate-600/45 transition cursor-pointer"
+            className="hud-surface-strong rounded-lg p-1.5 text-slate-200 hover:bg-slate-800 border border-slate-500/35 transition cursor-pointer"
           >
             <ResetIconSvg />
           </button>
@@ -304,22 +382,22 @@ export function Hud({
             type="button"
             onClick={onPause}
             title="一時停止 (P / Esc)"
-            className="hud-surface-strong rounded-lg p-2 text-slate-200 hover:bg-slate-800 border border-slate-600/45 transition cursor-pointer"
+            className="hud-surface-strong rounded-lg p-1.5 text-slate-200 hover:bg-slate-800 border border-slate-500/35 transition cursor-pointer"
           >
             <PauseIconSvg />
           </button>
         </div>
       </div>
 
-      {/* Alert & Toast (clear of toll gantry & sightline) */}
-      <div className="fixed top-[60px] left-1/2 -translate-x-1/2 flex flex-col items-center gap-1.5 pointer-events-none z-20">
+      {/* Alert & Toast (clear of top bars & sightline) */}
+      <div className="fixed top-[66px] left-1/2 -translate-x-1/2 flex flex-col items-center gap-1.5 pointer-events-none z-20">
         {snap.alertText && (
           <div className="px-4 py-1.5 rounded-md bg-red-600/95 border border-red-300 text-white font-black text-xs sm:text-sm tracking-wide flex items-center gap-2 shadow-lg">
             <WarningIconSvg className="w-4 h-4 shrink-0" />
             <span>{snap.alertText}</span>
           </div>
         )}
-        {snap.toastText && (
+        {snap.toastText && !mapsOpen && (
           <div className="px-3.5 py-1 rounded-md hud-surface-strong border border-sky-400/50 text-sky-100 font-bold text-[11px] shadow">
             {snap.toastText}
           </div>
@@ -327,10 +405,10 @@ export function Hud({
       </div>
       <div className="flex-1" />
 
-      {/* Bottom Instruments & Full-Shape Minimap */}
+      {/* Bottom Instruments & Elevation-Colored Minimap */}
       <div className="flex items-end justify-between gap-3">
-        {/* Bottom-left digital automotive instrument cluster */}
-        <div className="hud-surface-strong rounded-xl p-2.5 sm:p-3 border border-slate-600/45 flex items-center gap-3.5 min-w-[248px]">
+        {/* Bottom-left motorsport digital cluster */}
+        <div className="hud-surface-strong rounded-xl p-2.5 sm:p-3 border border-slate-500/35 flex items-center gap-3.5 min-w-[254px]">
           <div className="relative w-24 h-18 sm:w-28 sm:h-20 flex items-center justify-center shrink-0">
             <svg viewBox="0 0 120 74" className="w-full h-full overflow-visible" aria-hidden="true">
               <path
@@ -378,9 +456,10 @@ export function Hud({
               <div className="font-bold text-slate-200 tabular-nums">{snap.energyMj.toFixed(2)}MJ</div>
             </div>
             <div>
-              <div className="text-[9px] text-slate-400 tracking-wider">ETC通過</div>
-              <div className="font-bold text-slate-200 tabular-nums">
-                {snap.tollCount}回 ¥{snap.tollFee}
+              <div className="text-[9px] text-slate-400 tracking-wider">標高/勾配</div>
+              <div className="font-bold text-emerald-300 tabular-nums">
+                {snap.elevationM}m {slopeSign}
+                {snap.slopePct.toFixed(0)}%
               </div>
             </div>
             <div>
@@ -436,19 +515,24 @@ export function Hud({
           </button>
         </div>
 
-        {/* Bottom-right true-shape course minimap */}
+        {/* Bottom-right true-shape elevation-colored course minimap */}
         <div className="hidden sm:flex flex-col items-end gap-1">
-          <div className="relative rounded-xl overflow-hidden border border-slate-600/50 shadow-lg">
+          <div className="relative rounded-xl overflow-hidden border border-slate-500/40 shadow-lg">
             <canvas ref={miniCanvasRef} width={144} height={144} className="block" />
             <div className="absolute top-1.5 left-2 text-[9px] font-mono text-slate-300/85 tracking-wider pointer-events-none">
               {snap.courseClosed ? `LAP ${snap.lapCount}` : 'ROUTE'}
+            </div>
+            <div className="absolute top-1.5 right-2 text-[9px] font-mono text-emerald-300/90 pointer-events-none tabular-nums">
+              {snap.fps}fps
             </div>
             <div className="absolute bottom-1.5 right-2 text-[9px] font-mono text-sky-300/90 pointer-events-none tabular-nums">
               交通 {snap.trafficActive}台
             </div>
           </div>
-          <div className="text-[10px] font-mono text-slate-300/90 px-2 py-0.5 hud-surface rounded-md tabular-nums">
-            {snap.crashCount > 0 ? `衝突 ${snap.crashCount}回` : '無事故走行'}
+          <div className="flex items-center gap-2 text-[10px] font-mono text-slate-300/90 px-2 py-0.5 hud-surface rounded-md border border-slate-500/25 tabular-nums">
+            <span>{snap.resolution.toUpperCase()}</span>
+            <span className="text-slate-600">|</span>
+            <span>{snap.crashCount > 0 ? `衝突 ${snap.crashCount}回` : '無事故走行'}</span>
           </div>
         </div>
       </div>

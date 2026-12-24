@@ -8,6 +8,7 @@ import {
 } from '@vis.gl/react-google-maps';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { buildTrackFromLatLng, type LatLngPoint, type TrackData } from '../sim/track';
+import type { RoadKindKey } from '../sim/types';
 import { CloseIconSvg, MapPinIconSvg, SearchIconSvg } from './Icons';
 
 interface LatLng {
@@ -27,19 +28,24 @@ interface PresetCourse {
   label: string;
   shortLabel: string;
   subtitle: string;
+  roadKind: RoadKindKey;
   origin: string;
   destination: string;
   intermediates: string[];
   forceClosed: boolean;
   avoidTolls?: boolean;
+  avoidHighways?: boolean;
 }
 
 interface LoadedRouteData {
   name: string;
   subtitle: string;
+  roadKind: RoadKindKey;
   distanceKm: number;
   durationMin: number;
   coords: LatLngPoint[];
+  elevations?: number[];
+  elevSpanM: number;
   forceClosed: boolean;
 }
 
@@ -52,64 +58,129 @@ const DEFAULT_CENTER: LatLng = { lat: 35.6762, lng: 139.75 };
 const ATTRIBUTION_IDS = ['gmp_mcp_codeassist_v1_aistudio'];
 
 /**
- * Live preset course definitions resolved purely through Google Maps Routes API.
- * Zero hardcoded coordinates — Google Maps returns the live road geometry and curves.
+ * Live preset course definitions resolved purely through Google Maps Routes & Elevation APIs.
+ * Zero hardcoded coordinates — Google Maps returns the live road geometry, curves, and elevation.
  */
-const PRESET_COURSES: readonly PresetCourse[] = [
+const EXPRESSWAY_PRESETS: readonly PresetCourse[] = [
   {
     id: 'shuto-c1',
     label: '首都高速都心環状線 (C1)',
     shortLabel: '首都高C1',
     subtitle: '都心環状線・実道路閉ループ',
+    roadKind: 'expressway',
     origin: '竹橋JCT, 東京',
     destination: '竹橋JCT, 東京',
     intermediates: ['谷町JCT, 東京', '浜崎橋JCT, 東京', '銀座出口, 東京', '江戸橋JCT, 東京'],
     forceClosed: true,
     avoidTolls: false,
+    avoidHighways: false,
   },
   {
     id: 'shuto-wangan',
     label: '首都高速湾岸線',
     shortLabel: '湾岸線',
     subtitle: 'お台場〜有明〜葛西 高速区間',
+    roadKind: 'expressway',
     origin: '東京港トンネル, 東京',
     destination: '舞浜, 千葉',
     intermediates: ['お台場, 東京', '有明JCT, 東京', '葛西JCT, 東京'],
     forceClosed: false,
     avoidTolls: false,
+    avoidHighways: false,
   },
   {
     id: 'hanshin-c1',
     label: '阪神高速1号環状線',
     shortLabel: '阪神環状',
     subtitle: '大阪都心環状線・実道路閉ループ',
+    roadKind: 'expressway',
     origin: '梅田出口, 大阪',
     destination: '梅田出口, 大阪',
     intermediates: ['本町, 大阪市中央区', 'なんば, 大阪', '夕陽丘, 大阪', '長堀橋, 大阪'],
     forceClosed: true,
     avoidTolls: false,
+    avoidHighways: false,
   },
   {
     id: 'tomei-ebina',
     label: '東名高速 海老名→横浜青葉',
     shortLabel: '東名高速',
     subtitle: '幹線高速カーブ区間',
+    roadKind: 'expressway',
     origin: '海老名サービスエリア',
     destination: '横浜青葉IC',
     intermediates: ['横浜町田IC'],
     forceClosed: false,
     avoidTolls: false,
+    avoidHighways: false,
   },
   {
     id: 'irohazaka',
     label: '日光いろは坂',
     shortLabel: 'いろは坂',
     subtitle: '連続ヘアピン山岳ワインディング',
+    roadKind: 'expressway',
     origin: '第二いろは坂, 日光市',
     destination: '中禅寺湖, 日光市',
     intermediates: ['明智平ロープウェイ, 日光市'],
     forceClosed: false,
     avoidTolls: true,
+    avoidHighways: true,
+  },
+] as const;
+
+const LOCAL_PRESETS: readonly PresetCourse[] = [
+  {
+    id: 'omotesando-shibuya',
+    label: '表参道〜渋谷 一般道',
+    shortLabel: '表参道〜渋谷',
+    subtitle: '歩道・信号・商業地区の市街地幹線',
+    roadKind: 'local',
+    origin: '表参道駅, 東京',
+    destination: '渋谷スクランブル交差点, 東京',
+    intermediates: ['青山学院大学, 東京'],
+    forceClosed: false,
+    avoidTolls: true,
+    avoidHighways: true,
+  },
+  {
+    id: 'ginza-chuo',
+    label: '銀座中央通り 一般道',
+    shortLabel: '銀座中央通り',
+    subtitle: '新橋〜銀座〜日本橋の平坦大通り',
+    roadKind: 'local',
+    origin: '新橋駅, 東京',
+    destination: '日本橋, 東京',
+    intermediates: ['銀座四丁目交差点, 東京', '京橋, 東京'],
+    forceClosed: false,
+    avoidTolls: true,
+    avoidHighways: true,
+  },
+  {
+    id: 'minatomirai',
+    label: '横浜みなとみらい 一般道',
+    shortLabel: 'みなとみらい',
+    subtitle: '桜木町〜赤レンガ〜山下公園',
+    roadKind: 'local',
+    origin: '桜木町駅, 横浜',
+    destination: '山下公園, 横浜',
+    intermediates: ['横浜赤レンガ倉庫, 横浜'],
+    forceClosed: false,
+    avoidTolls: true,
+    avoidHighways: true,
+  },
+  {
+    id: 'midosuji',
+    label: '大阪 御堂筋 一般道',
+    shortLabel: '御堂筋',
+    subtitle: '梅田〜本町〜なんばの南北幹線',
+    roadKind: 'local',
+    origin: '梅田駅, 大阪',
+    destination: 'なんば駅, 大阪',
+    intermediates: ['本町駅, 大阪', '心斎橋駅, 大阪'],
+    forceClosed: false,
+    avoidTolls: true,
+    avoidHighways: true,
   },
 ] as const;
 
@@ -153,8 +224,10 @@ interface RouteControllerProps {
   intermediates: string[];
   routeName: string;
   routeSubtitle: string;
+  roadKind: RoadKindKey;
   forceClosed: boolean;
   avoidTolls: boolean;
+  avoidHighways: boolean;
   onLoaded: (data: LoadedRouteData | null) => void;
   onBusy: (busy: boolean) => void;
   onError: (msg: string) => void;
@@ -167,14 +240,17 @@ function RoutePolylineController({
   intermediates,
   routeName,
   routeSubtitle,
+  roadKind,
   forceClosed,
   avoidTolls,
+  avoidHighways,
   onLoaded,
   onBusy,
   onError,
 }: RouteControllerProps) {
   const map = useMap();
   const routesLib = useMapsLibrary('routes');
+  const elevationLib = useMapsLibrary('elevation');
   const polyRef = useRef<google.maps.Polyline | null>(null);
   const inFlightRef = useRef(false);
   const reqOriginRef = useRef<string | LatLng | null>(null);
@@ -210,7 +286,10 @@ function RoutePolylineController({
           routingPreference: google.maps.routes.RoutingPreference.TRAFFIC_AWARE,
           polylineQuality: google.maps.routes.PolylineQuality.HIGH_QUALITY,
           computeAlternativeRoutes: false,
-          routeModifiers: { avoidTolls },
+          routeModifiers: {
+            avoidTolls,
+            avoidHighways,
+          },
           language: 'ja',
           region: 'JP',
           internalUsageAttributionIds: ATTRIBUTION_IDS,
@@ -230,7 +309,7 @@ function RoutePolylineController({
         polyRef.current = new google.maps.Polyline({
           path: rawPath,
           geodesic: true,
-          strokeColor: '#38bdf8',
+          strokeColor: roadKind === 'local' ? '#10b981' : '#38bdf8',
           strokeOpacity: 0.95,
           strokeWeight: 5,
           map,
@@ -247,15 +326,66 @@ function RoutePolylineController({
         }
         map.fitBounds(bounds, 36);
 
+        // Sample real terrain elevation via Google Maps ElevationService (optional graceful fallback)
+        let elevations: number[] | undefined;
+        let elevSpanM = 0;
+        if (elevationLib && coords.length >= 2) {
+          try {
+            const maxReqPts = 48;
+            const stride = Math.max(1, Math.ceil(coords.length / maxReqPts));
+            const pathSample: google.maps.LatLngLiteral[] = [];
+            for (let i = 0; i < coords.length; i += stride) {
+              pathSample.push({ lat: coords[i].lat, lng: coords[i].lng });
+            }
+            const last = coords[coords.length - 1];
+            const prev = pathSample[pathSample.length - 1];
+            if (prev.lat !== last.lat || prev.lng !== last.lng) {
+              pathSample.push({ lat: last.lat, lng: last.lng });
+            }
+            const elevator = new elevationLib.ElevationService();
+            const elevRes = await elevator.getElevationAlongPath({
+              path: pathSample,
+              samples: 80,
+            });
+            if (!cancelled && elevRes?.results && elevRes.results.length >= 2) {
+              const rawElev = elevRes.results.map((r) => r.elevation);
+              let minE = Infinity;
+              let maxE = -Infinity;
+              for (const e of rawElev) {
+                if (e < minE) minE = e;
+                if (e > maxE) maxE = e;
+              }
+              elevSpanM = Math.max(0, Math.round(maxE - minE));
+              // Resample elevations to match coords.length 1:1
+              elevations = coords.map((_, i) => {
+                const t = coords.length > 1 ? i / (coords.length - 1) : 0;
+                const fi = t * (rawElev.length - 1);
+                const i0 = Math.floor(fi);
+                const i1 = Math.min(rawElev.length - 1, i0 + 1);
+                const frac = fi - i0;
+                return rawElev[i0] * (1 - frac) + rawElev[i1] * frac;
+              });
+            }
+          } catch {
+            // Gracefully continue without elevation if Elevation API is blocked or over quota
+            elevations = undefined;
+            elevSpanM = 0;
+          }
+        }
+
+        if (cancelled) return;
         const distKm = typeof route.distanceMeters === 'number' ? route.distanceMeters / 1000 : 0;
         const durMin = typeof route.durationMillis === 'number' ? route.durationMillis / 60000 : 0;
 
         onLoaded({
           name: routeName,
           subtitle: routeSubtitle,
+          roadKind,
           distanceKm: Math.round(distKm * 10) / 10,
           durationMin: Math.max(1, Math.round(durMin)),
           coords,
+          elevations,
+          elevSpanM,
           forceClosed,
         });
       } catch (err) {
@@ -277,7 +407,21 @@ function RoutePolylineController({
     return () => {
       cancelled = true;
     };
-  }, [requestId, map, routesLib, avoidTolls, routeName, routeSubtitle, forceClosed, onLoaded, onBusy, onError]);
+  }, [
+    requestId,
+    map,
+    routesLib,
+    elevationLib,
+    avoidTolls,
+    avoidHighways,
+    roadKind,
+    routeName,
+    routeSubtitle,
+    forceClosed,
+    onLoaded,
+    onBusy,
+    onError,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -396,19 +540,21 @@ export function MapsPanel({ onClose, onLoadTrack }: MapsPanelProps) {
   const apiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined;
   const [mapTypeId, setMapTypeId] = useState<'roadmap' | 'satellite'>('roadmap');
   const [showTraffic, setShowTraffic] = useState(true);
+  const [roadKind, setRoadKind] = useState<RoadKindKey>('expressway');
   const [avoidTolls, setAvoidTolls] = useState(false);
+  const [avoidHighways, setAvoidHighways] = useState(false);
 
   // Route selection state
   const [activePresetId, setActivePresetId] = useState<string>('shuto-c1');
   const [originPin, setOriginPin] = useState<LatLng | null>(null);
   const [destPin, setDestPin] = useState<LatLng | null>(null);
   const [clickMode, setClickMode] = useState<'origin' | 'dest'>('origin');
-  const [originSpec, setOriginSpec] = useState<string | LatLng | null>(PRESET_COURSES[0].origin);
-  const [destSpec, setDestSpec] = useState<string | LatLng | null>(PRESET_COURSES[0].destination);
-  const [intermediates, setIntermediates] = useState<string[]>([...PRESET_COURSES[0].intermediates]);
-  const [routeName, setRouteName] = useState(PRESET_COURSES[0].label);
-  const [routeSubtitle, setRouteSubtitle] = useState(PRESET_COURSES[0].subtitle);
-  const [forceClosed, setForceClosed] = useState(PRESET_COURSES[0].forceClosed);
+  const [originSpec, setOriginSpec] = useState<string | LatLng | null>(EXPRESSWAY_PRESETS[0].origin);
+  const [destSpec, setDestSpec] = useState<string | LatLng | null>(EXPRESSWAY_PRESETS[0].destination);
+  const [intermediates, setIntermediates] = useState<string[]>([...EXPRESSWAY_PRESETS[0].intermediates]);
+  const [routeName, setRouteName] = useState(EXPRESSWAY_PRESETS[0].label);
+  const [routeSubtitle, setRouteSubtitle] = useState(EXPRESSWAY_PRESETS[0].subtitle);
+  const [forceClosed, setForceClosed] = useState(EXPRESSWAY_PRESETS[0].forceClosed);
   const [requestId, setRequestId] = useState(1);
 
   const [loadedRoute, setLoadedRoute] = useState<LoadedRouteData | null>(null);
@@ -417,6 +563,7 @@ export function MapsPanel({ onClose, onLoadTrack }: MapsPanelProps) {
 
   const handlePickPreset = useCallback((preset: PresetCourse) => {
     setActivePresetId(preset.id);
+    setRoadKind(preset.roadKind);
     setOriginPin(null);
     setDestPin(null);
     setOriginSpec(preset.origin);
@@ -426,19 +573,36 @@ export function MapsPanel({ onClose, onLoadTrack }: MapsPanelProps) {
     setRouteSubtitle(preset.subtitle);
     setForceClosed(preset.forceClosed);
     setAvoidTolls(Boolean(preset.avoidTolls));
+    setAvoidHighways(Boolean(preset.avoidHighways));
     setRequestId((n) => n + 1);
   }, []);
 
-  const triggerCustomRoute = useCallback((o: LatLng, d: LatLng, oLabel?: string, dLabel?: string) => {
-    setActivePresetId('custom');
-    setOriginSpec(o);
-    setDestSpec(d);
-    setIntermediates([]);
-    setRouteName(oLabel && dLabel ? `${oLabel} → ${dLabel}` : 'カスタム実道路コース');
-    setRouteSubtitle('Google Maps ルートから生成');
-    setForceClosed(false);
-    setRequestId((n) => n + 1);
-  }, []);
+  const handleSwitchRoadKindTab = useCallback(
+    (nextKind: RoadKindKey) => {
+      if (nextKind === roadKind) return;
+      const firstPreset = nextKind === 'local' ? LOCAL_PRESETS[0] : EXPRESSWAY_PRESETS[0];
+      handlePickPreset(firstPreset);
+    },
+    [roadKind, handlePickPreset],
+  );
+
+  const triggerCustomRoute = useCallback(
+    (o: LatLng, d: LatLng, oLabel?: string, dLabel?: string) => {
+      setActivePresetId('custom');
+      setOriginSpec(o);
+      setDestSpec(d);
+      setIntermediates([]);
+      setRouteName(oLabel && dLabel ? `${oLabel} → ${dLabel}` : 'カスタム実道路コース');
+      setRouteSubtitle(
+        roadKind === 'local'
+          ? 'Google Maps 一般道ルートから生成'
+          : 'Google Maps ルートから生成',
+      );
+      setForceClosed(false);
+      setRequestId((n) => n + 1);
+    },
+    [roadKind],
+  );
 
   const handleMapClick = useCallback(
     (ev: { detail: { latLng: LatLng | null } }) => {
@@ -489,20 +653,24 @@ export function MapsPanel({ onClose, onLoadTrack }: MapsPanelProps) {
       loadedRoute.subtitle,
       loadedRoute.coords,
       forceClosed,
+      roadKind,
+      loadedRoute.elevations,
     );
     onLoadTrack(track);
-  }, [loadedRoute, activePresetId, forceClosed, onLoadTrack]);
+  }, [loadedRoute, activePresetId, forceClosed, roadKind, onLoadTrack]);
+
+  const activePresets = roadKind === 'local' ? LOCAL_PRESETS : EXPRESSWAY_PRESETS;
 
   return (
     <div
-      className="fixed top-14 right-3 z-40 w-[368px] sm:w-[468px] max-w-[95vw] max-h-[calc(100vh-70px)] overflow-y-auto hud-surface-strong rounded-xl border border-slate-600/60 shadow-2xl pointer-events-auto"
+      className="fixed top-14 right-3 z-40 w-[372px] sm:w-[476px] max-w-[95vw] max-h-[calc(100vh-70px)] overflow-y-auto hud-surface-strong rounded-xl border border-slate-500/45 shadow-2xl pointer-events-auto"
       style={{ marginTop: 'env(safe-area-inset-top)', marginRight: 'env(safe-area-inset-right)' }}
     >
       {/* Header */}
       <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-slate-700/70">
         <div className="flex items-center gap-2 text-slate-100 font-bold text-xs">
           <MapPinIconSvg className="w-4 h-4 text-sky-400" />
-          <span>実道路3Dコース生成 (Google Maps)</span>
+          <span>実道路・実標高 3Dコース生成 (Google Maps)</span>
         </div>
         <button
           type="button"
@@ -516,18 +684,46 @@ export function MapsPanel({ onClose, onLoadTrack }: MapsPanelProps) {
 
       {!apiKey ? (
         <div className="p-4 text-xs text-amber-200 bg-amber-950/60">
-          Google Maps APIキーが未設定です。環境変数 VITE_GOOGLE_MAPS_API_KEY を設定すると実道路線形を取得できます。
+          Google Maps APIキーが未設定です。環境変数 VITE_GOOGLE_MAPS_API_KEY を設定すると実道路線形・標高を取得できます。
         </div>
       ) : (
         <APIProvider apiKey={apiKey} language="ja" region="JP">
           <div className="p-3 space-y-2.5">
-            {/* Quick Expressway Presets */}
+            {/* Road kind selector: Expressway vs Local Surface Roads */}
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-slate-950/80 border border-slate-700/70">
+              <button
+                type="button"
+                onClick={() => handleSwitchRoadKindTab('expressway')}
+                className={`py-1.5 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                  roadKind === 'expressway'
+                    ? 'bg-sky-500 text-slate-950'
+                    : 'text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                高速道路 (高架・峠)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSwitchRoadKindTab('local')}
+                className={`py-1.5 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                  roadKind === 'local'
+                    ? 'bg-emerald-500 text-slate-950'
+                    : 'text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                一般道 (市街地・歩道)
+              </button>
+            </div>
+
+            {/* Quick Presets */}
             <div className="space-y-1">
-              <div className="text-[10px] font-mono tracking-wider text-slate-400 uppercase">
-                代表的な高速・ワインディング（実道路線形を取得）
+              <div className="text-[10px] font-mono tracking-wider text-slate-400">
+                {roadKind === 'local'
+                  ? '一般道プリセット（信号・歩道・街路樹・実標高を取得）'
+                  : '高速・山岳プリセット（実道路線形・実標高を取得）'}
               </div>
               <div className="flex flex-wrap gap-1.5">
-                {PRESET_COURSES.map((preset) => {
+                {activePresets.map((preset) => {
                   const active = activePresetId === preset.id;
                   return (
                     <button
@@ -536,7 +732,9 @@ export function MapsPanel({ onClose, onLoadTrack }: MapsPanelProps) {
                       onClick={() => handlePickPreset(preset)}
                       className={`px-2.5 py-1 rounded-md text-[11px] font-bold border transition cursor-pointer ${
                         active
-                          ? 'bg-sky-500 text-slate-950 border-sky-300'
+                          ? roadKind === 'local'
+                            ? 'bg-emerald-500 text-slate-950 border-emerald-300'
+                            : 'bg-sky-500 text-slate-950 border-sky-300'
                           : 'bg-slate-900/90 text-slate-200 border-slate-700/80 hover:border-slate-500'
                       }`}
                     >
@@ -586,7 +784,20 @@ export function MapsPanel({ onClose, onLoadTrack }: MapsPanelProps) {
                   渋滞
                 </button>
               </div>
-              <div className="flex items-center gap-3 text-slate-300">
+              <div className="flex items-center gap-2.5 text-slate-300">
+                <label className="flex items-center gap-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={avoidHighways}
+                    onChange={(e) => {
+                      const v = e.target.checked;
+                      setAvoidHighways(v);
+                      setRequestId((n) => n + 1);
+                    }}
+                    className="accent-emerald-500"
+                  />
+                  <span>高速回避</span>
+                </label>
                 <label className="flex items-center gap-1 cursor-pointer">
                   <input
                     type="checkbox"
@@ -606,13 +817,13 @@ export function MapsPanel({ onClose, onLoadTrack }: MapsPanelProps) {
                     onChange={(e) => setForceClosed(e.target.checked)}
                     className="accent-sky-500"
                   />
-                  <span>周回接続</span>
+                  <span>周回</span>
                 </label>
               </div>
             </div>
 
             {/* Map viewport */}
-            <div className="w-full h-[250px] rounded-lg overflow-hidden border border-slate-700/80 relative bg-slate-900">
+            <div className="w-full h-[236px] rounded-lg overflow-hidden border border-slate-700/80 relative bg-slate-900">
               <GoogleMap
                 defaultCenter={DEFAULT_CENTER}
                 defaultZoom={12}
@@ -644,8 +855,10 @@ export function MapsPanel({ onClose, onLoadTrack }: MapsPanelProps) {
                   intermediates={intermediates}
                   routeName={routeName}
                   routeSubtitle={routeSubtitle}
+                  roadKind={roadKind}
                   forceClosed={forceClosed}
                   avoidTolls={avoidTolls}
+                  avoidHighways={avoidHighways}
                   onLoaded={setLoadedRoute}
                   onBusy={setBusy}
                   onError={setErrorMsg}
@@ -653,7 +866,7 @@ export function MapsPanel({ onClose, onLoadTrack }: MapsPanelProps) {
               </GoogleMap>
               {busy && (
                 <div className="absolute inset-0 bg-slate-950/55 flex items-center justify-center text-xs font-bold text-sky-200 pointer-events-none">
-                  実道路線形を取得中...
+                  実道路線形・標高データを取得中...
                 </div>
               )}
             </div>
@@ -679,12 +892,31 @@ export function MapsPanel({ onClose, onLoadTrack }: MapsPanelProps) {
 
             {/* Loaded route summary & Generate 3D course CTA */}
             {loadedRoute && (
-              <div className="p-2.5 rounded-lg bg-slate-950/90 border border-sky-500/40 space-y-2">
+              <div
+                className={`p-2.5 rounded-lg bg-slate-950/90 border space-y-2 ${
+                  roadKind === 'local' ? 'border-emerald-500/45' : 'border-sky-500/45'
+                }`}
+              >
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="text-xs font-bold text-slate-100 truncate">{loadedRoute.name}</div>
-                    <div className="text-[10px] font-mono text-slate-400">
-                      延長 {loadedRoute.distanceKm} km ・ 目安 {loadedRoute.durationMin} 分 ・ 補間点 {loadedRoute.coords.length} ・ {forceClosed ? '閉ループ周回' : '区間走行'}
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-bold text-slate-100 truncate">
+                        {loadedRoute.name}
+                      </span>
+                      <span
+                        className={`text-[9px] font-mono px-1 py-0.5 rounded border shrink-0 ${
+                          roadKind === 'local'
+                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40'
+                            : 'bg-sky-500/20 text-sky-300 border-sky-400/40'
+                        }`}
+                      >
+                        {roadKind === 'local' ? '一般道' : '高架高速'}
+                      </span>
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-400 tabular-nums mt-0.5">
+                      延長 {loadedRoute.distanceKm} km ・ 高低差 {loadedRoute.elevSpanM} m ・ 目安{' '}
+                      {loadedRoute.durationMin} 分 ・ 補間点 {loadedRoute.coords.length} ・{' '}
+                      {forceClosed ? '閉ループ' : '区間'}
                     </div>
                   </div>
                 </div>
@@ -692,14 +924,29 @@ export function MapsPanel({ onClose, onLoadTrack }: MapsPanelProps) {
                   type="button"
                   onClick={handleGenerate3D}
                   disabled={busy}
-                  className="w-full py-2.5 rounded-lg bg-sky-500 hover:bg-sky-400 active:scale-[0.99] disabled:opacity-50 text-slate-950 font-black text-xs tracking-wide transition cursor-pointer flex items-center justify-center gap-1.5"
+                  className={`w-full py-2.5 rounded-lg active:scale-[0.99] disabled:opacity-50 text-slate-950 font-black text-xs tracking-wide transition cursor-pointer flex items-center justify-center gap-1.5 ${
+                    roadKind === 'local'
+                      ? 'bg-emerald-500 hover:bg-emerald-400'
+                      : 'bg-sky-500 hover:bg-sky-400'
+                  }`}
                 >
-                  <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <svg
+                    viewBox="0 0 24 24"
+                    className="w-4 h-4"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.4"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
                     <polygon points="12 2 2 7 12 12 22 7 12 2" />
                     <polyline points="2 17 12 22 22 17" />
                     <polyline points="2 12 12 17 22 12" />
                   </svg>
-                  <span>この実道路で3Dコース生成・走行</span>
+                  <span>
+                    この実道路 ({roadKind === 'local' ? '一般道' : '高架'}) で3Dコース生成
+                  </span>
                 </button>
               </div>
             )}

@@ -19,7 +19,7 @@ export function TitleScreen({ onStart, onOpenMaps }: TitleScreenProps) {
         <div className="flex items-center gap-2.5">
           <BrandLogoSvg className="w-10 h-10 drop-shadow" />
           <span className="font-mono text-[11px] tracking-[0.28em] uppercase text-sky-300 font-semibold hero-text-stroke">
-            SHUTO EXPRESSWAY PHYSICS SIM
+            PHOTOREAL ROAD &amp; CRASH SIMULATOR
           </span>
         </div>
         <h1 className="text-4xl sm:text-6xl font-black tracking-tight text-slate-50 hero-text-stroke leading-tight">
@@ -28,7 +28,7 @@ export function TitleScreen({ onStart, onOpenMaps }: TitleScreenProps) {
           シミュレーター
         </h1>
         <p className="text-sm sm:text-base text-slate-200/95 font-medium max-w-2xl hero-text-stroke">
-          実道路の首都高線形・閉ループ高架コース・最大120台の交通車両と弾塑性クラッシュを再現
+          高速高架・一般道・実標高高低差・最大8K/無制限FPS・スマート車線変更AIと多重事故防止切替
         </p>
       </div>
 

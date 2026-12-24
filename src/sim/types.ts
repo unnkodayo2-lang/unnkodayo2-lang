@@ -8,10 +8,14 @@ export type VehicleKey =
   | 'bus';
 
 export type RoadSurfaceKey = 'dry' | 'wet' | 'ice';
+export type RoadKindKey = 'expressway' | 'local';
+export type ResolutionKey = '1k' | '2k' | '4k' | '8k';
+export type FpsLimitValue = 24 | 30 | 60 | 120 | 240 | 0; // 0 = unlimited
 export type TimeOfDayKey = 'day' | 'evening' | 'night';
 export type CameraModeKey = 'follow' | 'cockpit' | 'orbit';
 export type GraphicsQualityKey = 'low' | 'medium' | 'high' | 'ultra';
 export type GamePhase = 'title' | 'playing' | 'paused';
+export type BuiltinCourseKey = 'expressway' | 'local' | 'mountain';
 
 export type SafetyKey =
   | 'aeb'
@@ -21,6 +25,7 @@ export type SafetyKey =
   | 'acc'
   | 'bsm'
   | 'mcb'
+  | 'pileupPrevention'
   | 'belt'
   | 'airbag'
   | 'policeChase';
@@ -81,7 +86,8 @@ export interface SimSettings {
   mode3d: boolean;
   cameraMode: CameraModeKey;
   graphicsQuality: GraphicsQualityKey;
-  targetFps: number;
+  resolution: ResolutionKey;
+  targetFps: FpsLimitValue;
   autoCruise: boolean;
   sirenOn: boolean;
   muted: boolean;
@@ -92,6 +98,7 @@ export interface SimSettings {
   acc: boolean;
   bsm: boolean;
   mcb: boolean;
+  pileupPrevention: boolean;
   belt: boolean;
   airbag: boolean;
   policeChase: boolean;
@@ -128,6 +135,8 @@ export interface HudSnapshot {
   distanceM: number;
   zoneName: string;
   fps: number;
+  targetFps: FpsLimitValue;
+  resolution: ResolutionKey;
   alertText: string;
   toastText: string;
   airbagDeployed: boolean;
@@ -139,23 +148,29 @@ export interface HudSnapshot {
   activeFlags: ActiveSafetyFlags;
   cornerDamage: CornerDamage;
   playerX: number;
+  playerY: number;
   playerZ: number;
   playerYaw: number;
+  elevationM: number;
+  slopePct: number;
   crashCount: number;
   maxSpeedKmh: number;
   courseName: string;
   courseLengthKm: number;
   courseSource: 'builtin' | 'google_maps';
+  courseKind: RoadKindKey;
   courseClosed: boolean;
   lapCount: number;
   trafficActive: number;
   curveRadiusM: number;
+  elevationSpanM: number;
 }
 
 export interface MinimapEntity {
   x: number;
   z: number;
   isPolice?: boolean;
+  isHazard?: boolean;
 }
 
 export interface MinimapSnapshot {
@@ -166,9 +181,11 @@ export interface MinimapSnapshot {
   policeActive: boolean;
   policeX: number;
   policeZ: number;
-  trackPoints: Array<{ x: number; z: number }>;
+  trackPoints: Array<{ x: number; z: number; y: number }>;
   trackClosed: boolean;
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
+  minY: number;
+  maxY: number;
 }
 
 export interface TouchInputState {

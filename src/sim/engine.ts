@@ -1,5 +1,4 @@
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { AudioEngine } from './audio';
 import {
   computeCollisionImpulse,
@@ -27,8 +26,12 @@ import {
   sampleSoftDeform,
   stepSoftGrid,
 } from './softBody';
+import { RESOLUTION_OPTIONS } from './constants';
+import { createHeadlightBeamTexture, createSkyEnvTexture } from './textures';
 import {
   createDefaultLoopTrack,
+  createLocalStreetTrack,
+  createMountainPassTrack,
   findNearestLaneOffset,
   projectOntoTrack,
   sampleTrackAt,
@@ -38,12 +41,15 @@ import {
 } from './track';
 import type {
   ActiveSafetyFlags,
+  BuiltinCourseKey,
   CornerDamage,
   GamePhase,
   HudSnapshot,
   MinimapSnapshot,
+  ResolutionKey,
   SimSettings,
   SoftNode,
+  TimeOfDayKey,
   TouchInputState,
   VehicleKey,
   VehicleSpec,
@@ -55,23 +61,31 @@ import {
   syncSoftBodyToVisual,
   type VehicleVisual,
 } from './vehicleBuilder';
-import { buildExpresswayWorld, type ExpresswayWorld } from './worldBuilder';
+import { buildExpresswayWorld, trackOffsetY, type ExpresswayWorld } from './worldBuilder';
 
 interface SimCar {
   spec: VehicleSpec;
   visual: VehicleVisual;
   grid: SoftNode[];
   x: number;
+  y: number;
   z: number;
   vx: number;
   vz: number;
   yaw: number;
+  pitch: number;
+  bank: number;
   yawVel: number;
   steer: number;
   wheelSpin: number;
   mass: number;
   inertia: number;
   laneRel: number;
+  targetLaneRel: number;
+  laneChangeCooldown: number;
+  blinkerDir: number; // -1 left, 0 off, 1 right
+  hazardOn: boolean;
+  crashed: boolean;
   cruiseSpeed: number;
   dirtySoft: boolean;
   braking: boolean;
@@ -127,18 +141,22 @@ export class CrashSimulatorEngine {
   private settings: SimSettings;
   private audio = new AudioEngine();
   private track: TrackData = createDefaultLoopTrack();
-  private cachedMinimapOutline: Array<{ x: number; z: number }> = [];
+  private cachedMinimapOutline: Array<{ x: number; z: number; y: number }> = [];
 
   private renderer!: THREE.WebGLRenderer;
   private scene!: THREE.Scene;
   private camera!: THREE.PerspectiveCamera;
-  private envRT: THREE.WebGLRenderTarget | null = null;
+  private pmremGen!: THREE.PMREMGenerator;
+  private envMaps: Partial<Record<TimeOfDayKey, THREE.WebGLRenderTarget>> = {};
+  private headlightBeams: THREE.Group | null = null;
+  private headlightBeamMat: THREE.MeshBasicMaterial | null = null;
   private keyLight!: THREE.DirectionalLight;
   private hemiLight!: THREE.HemisphereLight;
   private rimLight!: THREE.DirectionalLight;
   private world!: ExpresswayWorld;
   private isSoftwareGl = false;
   private aniso = 4;
+  private lastRenderMs = 0;
 
   private player!: SimCar;
   private traffic: SimCar[] = [];
@@ -253,7 +271,7 @@ export class CrashSimulatorEngine {
     const stride = Math.max(1, Math.floor(pts.length / 120));
     this.cachedMinimapOutline = [];
     for (let i = 0; i < pts.length; i += stride) {
-      this.cachedMinimapOutline.push({ x: pts[i].x, z: pts[i].z });
+      this.cachedMinimapOutline.push({ x: pts[i].x, z: pts[i].z, y: pts[i].y });
     }
   }
 
@@ -287,16 +305,14 @@ export class CrashSimulatorEngine {
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x9bc4e8);
-    this.scene.fog = new THREE.FogExp2(0xbed6eb, 0.00095);
+    this.scene.fog = new THREE.FogExp2(0xbed6eb, 0.0009);
 
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    const roomEnv = new RoomEnvironment();
-    this.envRT = pmrem.fromScene(roomEnv, 0.04);
-    this.scene.environment = this.envRT.texture;
-    roomEnv.dispose();
-    pmrem.dispose();
+    this.pmremGen = new THREE.PMREMGenerator(this.renderer);
+    this.pmremGen.compileEquirectangularShader();
+    this.ensureEnvMap(this.settings.timeOfDay);
 
     this.camera = new THREE.PerspectiveCamera(58, w / h, 0.15, 6000);
+    this.applyResolution(this.settings.resolution);
 
     this.hemiLight = new THREE.HemisphereLight(0xd9ecff, 0x334155, 0.85);
     this.scene.add(this.hemiLight);
@@ -398,8 +414,92 @@ export class CrashSimulatorEngine {
       this.syncPoliceCar(true);
     }
     this.snapCameraImmediate();
-    this.showToast(`実道路コース読込完了: ${newTrack.name} (${(newTrack.totalLength / 1000).toFixed(1)}km)`);
+    this.showToast(`コース読込完了: ${newTrack.name} (${(newTrack.totalLength / 1000).toFixed(1)}km / 高低差${Math.round(newTrack.maxY - newTrack.minY)}m)`);
     this.emitHud(true);
+  }
+
+  public loadBuiltinCourse(key: BuiltinCourseKey) {
+    const track =
+      key === 'local'
+        ? createLocalStreetTrack()
+        : key === 'mountain'
+          ? createMountainPassTrack()
+          : createDefaultLoopTrack();
+    this.loadTrack(track);
+  }
+
+  private ensureEnvMap(tod: TimeOfDayKey) {
+    if (!this.envMaps[tod]) {
+      const equirect = createSkyEnvTexture(tod);
+      this.envMaps[tod] = this.pmremGen.fromEquirectangular(equirect);
+      equirect.dispose();
+    }
+    this.scene.environment = this.envMaps[tod]!.texture;
+  }
+
+  private applyResolution(preset: ResolutionKey) {
+    const w = Math.max(1, this.container.clientWidth);
+    const h = Math.max(1, this.container.clientHeight);
+    if (this.isSoftwareGl) {
+      this.renderer.setPixelRatio(1);
+      this.renderer.setSize(w, h, false);
+      this.renderer.domElement.style.width = `${w}px`;
+      this.renderer.domElement.style.height = `${h}px`;
+      return;
+    }
+    const spec = RESOLUTION_OPTIONS.find((r) => r.key === preset) ?? RESOLUTION_OPTIONS[1];
+    const gl = this.renderer.getContext();
+    const maxDim = Math.min(8192, Number(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) || 4096));
+    const scaleX = spec.width / w;
+    const scaleY = spec.height / h;
+    let ratio = Math.max(scaleX, scaleY);
+    if (preset === '1k') ratio = Math.min(ratio, 1.0);
+    // Clamp safely so 8K doesn't overflow GPU renderbuffer memory
+    const maxSafeRatio = Math.min(4.0, maxDim / Math.max(w, h));
+    ratio = Math.max(0.75, Math.min(maxSafeRatio, ratio));
+    this.renderer.setPixelRatio(ratio);
+    this.renderer.setSize(w, h, false);
+    this.renderer.domElement.style.width = '100%';
+    this.renderer.domElement.style.height = '100%';
+  }
+
+  private attachHeadlightBeams(car: SimCar) {
+    if (this.headlightBeams) {
+      this.headlightBeams.parent?.remove(this.headlightBeams);
+    }
+    const g = new THREE.Group();
+    if (!this.headlightBeamMat) {
+      const beamTex = createHeadlightBeamTexture();
+      this.headlightBeamMat = new THREE.MeshBasicMaterial({
+        map: beamTex,
+        color: 0xf4f7ff,
+        transparent: true,
+        opacity: 0.0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+    }
+    // Wide feathered ground-projected headlight pool on the asphalt
+    const groundBeamGeo = new THREE.PlaneGeometry(5.6, 26);
+    groundBeamGeo.rotateX(-Math.PI / 2);
+    groundBeamGeo.translate(0, 0, -13);
+    [-car.spec.width * 0.34, car.spec.width * 0.34].forEach((ox) => {
+      const m = new THREE.Mesh(groundBeamGeo, this.headlightBeamMat!);
+      m.position.set(ox, 0.09, -car.spec.length * 0.44);
+      g.add(m);
+    });
+    // Subtle angled atmospheric beam shaft visible behind the car
+    const upperBeamGeo = new THREE.PlaneGeometry(3.4, 16);
+    upperBeamGeo.rotateX(-Math.PI / 2 + 0.06);
+    upperBeamGeo.translate(0, 0, -8);
+    [-car.spec.width * 0.34, car.spec.width * 0.34].forEach((ox) => {
+      const m = new THREE.Mesh(upperBeamGeo, this.headlightBeamMat!);
+      m.position.set(ox, 0.48, -car.spec.length * 0.45);
+      g.add(m);
+    });
+    car.visual.root.add(g);
+    this.headlightBeams = g;
   }
 
   private createSimCar(
@@ -413,25 +513,35 @@ export class CrashSimulatorEngine {
     const pt = sampleTrackAt(this.track, trackS);
     const x = pt.x + pt.nx * laneRel;
     const z = pt.z + pt.nz * laneRel;
+    const y = trackOffsetY(pt, laneRel);
     const visual = createVehicle3D(spec, color, isPlayer, isPolice);
-    visual.root.position.set(x, 0, z);
-    visual.root.rotation.y = pt.heading;
+    visual.root.position.set(x, y, z);
+    visual.root.rotation.order = 'YXZ';
+    visual.root.rotation.set(Math.atan(pt.slope), pt.heading, pt.bank);
     this.scene.add(visual.root);
     return {
       spec,
       visual,
       grid: createSoftGrid(spec),
       x,
+      y,
       z,
       vx: 0,
       vz: 0,
       yaw: pt.heading,
+      pitch: Math.atan(pt.slope),
+      bank: pt.bank,
       yawVel: 0,
       steer: 0,
       wheelSpin: 0,
       mass: spec.mass,
       inertia: computeVehicleInertia(spec),
       laneRel,
+      targetLaneRel: laneRel,
+      laneChangeCooldown: 1 + Math.random() * 4,
+      blinkerDir: 0,
+      hazardOn: false,
+      crashed: false,
       cruiseSpeed: 22 + Math.random() * 14,
       dirtySoft: false,
       braking: false,
@@ -454,6 +564,7 @@ export class CrashSimulatorEngine {
     const spec = VEHICLE_SPECS[vehicleKey];
     const startS = wrapS(this.track.tollS - 68, this.track.totalLength, this.track.closed);
     this.player = this.createSimCar(spec, startS, 0, true);
+    this.attachHeadlightBeams(this.player);
     this.lastPlayerS = this.player.trackS;
     this.lastTollPassS = this.player.trackS;
     this.clearFlyingParts();
@@ -593,6 +704,9 @@ export class CrashSimulatorEngine {
     const laneRel = findNearestLaneOffset(this.player.trackOffset);
     this.player.x = pt.x + pt.nx * laneRel;
     this.player.z = pt.z + pt.nz * laneRel;
+    this.player.y = trackOffsetY(pt, laneRel);
+    this.player.pitch = Math.atan(pt.slope);
+    this.player.bank = pt.bank;
     this.player.yaw = pt.heading;
     this.player.vx = 0;
     this.player.vz = 0;
@@ -664,14 +778,8 @@ export class CrashSimulatorEngine {
     if (prev.policeChase !== next.policeChase) {
       this.syncPoliceCar(next.policeChase);
     }
-    if (prev.graphicsQuality !== next.graphicsQuality) {
-      const pr =
-        this.isSoftwareGl || next.graphicsQuality === 'low'
-          ? 1
-          : next.graphicsQuality === 'ultra'
-            ? Math.min(window.devicePixelRatio || 1, 2)
-            : Math.min(window.devicePixelRatio || 1, 1.5);
-      this.renderer.setPixelRatio(pr);
+    if (prev.resolution !== next.resolution || prev.graphicsQuality !== next.graphicsQuality) {
+      this.applyResolution(next.resolution);
     }
     this.emitHud(true);
   }
@@ -682,33 +790,38 @@ export class CrashSimulatorEngine {
 
   private applyTimeOfDay(tod: SimSettings['timeOfDay']) {
     this.world.applyTimeOfDay(tod);
+    this.ensureEnvMap(tod);
     if (tod === 'day') {
       this.scene.background = new THREE.Color(0x9bc4e8);
-      this.scene.fog = new THREE.FogExp2(0xbed6eb, 0.00095);
+      this.scene.fog = new THREE.FogExp2(0xbed6eb, 0.00085);
       this.hemiLight.color.setHex(0xd9ecff);
       this.hemiLight.groundColor.setHex(0x334155);
-      this.hemiLight.intensity = 0.88;
+      this.hemiLight.intensity = 0.85;
       this.keyLight.color.setHex(0xfff1d6);
-      this.keyLight.intensity = 2.25;
-      this.renderer.toneMappingExposure = 1.08;
+      this.keyLight.intensity = 2.35;
+      this.renderer.toneMappingExposure = 1.06;
+      if (this.headlightBeamMat) this.headlightBeamMat.opacity = 0;
     } else if (tod === 'evening') {
       this.scene.background = new THREE.Color(0xc26e4a);
-      this.scene.fog = new THREE.FogExp2(0xb86d52, 0.00125);
+      this.scene.fog = new THREE.FogExp2(0xb86d52, 0.00118);
       this.hemiLight.color.setHex(0xffc99e);
       this.hemiLight.groundColor.setHex(0x282128);
-      this.hemiLight.intensity = 0.68;
+      this.hemiLight.intensity = 0.72;
       this.keyLight.color.setHex(0xff9b54);
-      this.keyLight.intensity = 2.45;
+      this.keyLight.intensity = 2.55;
       this.renderer.toneMappingExposure = 1.05;
+      if (this.headlightBeamMat) this.headlightBeamMat.opacity = 0.24;
     } else {
-      this.scene.background = new THREE.Color(0x040812);
-      this.scene.fog = new THREE.FogExp2(0x060b16, 0.00145);
-      this.hemiLight.color.setHex(0x2b456b);
-      this.hemiLight.groundColor.setHex(0x070c14);
-      this.hemiLight.intensity = 0.2;
-      this.keyLight.color.setHex(0x6b95c9);
-      this.keyLight.intensity = 0.34;
-      this.renderer.toneMappingExposure = 0.96;
+      // Realistic urban night ambient sky glow so asphalt & markings stay crisp and legible
+      this.scene.background = new THREE.Color(0x0b1528);
+      this.scene.fog = new THREE.FogExp2(0x0d182d, 0.00105);
+      this.hemiLight.color.setHex(0x5b82b8);
+      this.hemiLight.groundColor.setHex(0x1f2b3d);
+      this.hemiLight.intensity = 0.72;
+      this.keyLight.color.setHex(0x9bc0f0);
+      this.keyLight.intensity = 1.05;
+      this.renderer.toneMappingExposure = 1.14;
+      if (this.headlightBeamMat) this.headlightBeamMat.opacity = 0.52;
     }
   }
 
@@ -719,7 +832,7 @@ export class CrashSimulatorEngine {
     const h = Math.max(1, this.container.clientHeight);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
-    this.renderer.setSize(w, h);
+    this.applyResolution(this.settings.resolution);
   };
 
   private handleKeyDown = (e: KeyboardEvent) => {
@@ -820,7 +933,9 @@ export class CrashSimulatorEngine {
     this.traffic.forEach((c) => c.visual.dispose());
     if (this.police) this.police.visual.dispose();
     this.world.dispose();
-    this.envRT?.dispose();
+    Object.values(this.envMaps).forEach((rt) => rt?.dispose());
+    this.pmremGen?.dispose();
+    this.headlightBeamMat?.dispose();
     this.renderer.dispose();
     if (dom.parentNode === this.container) this.container.removeChild(dom);
   }
@@ -835,13 +950,23 @@ export class CrashSimulatorEngine {
     this.rafId = null;
 
     const now = performance.now();
+    // Enforce user-selectable FPS cap (24 / 30 / 60 / 120 / 240 / 0 = unlimited)
+    if (!this.isSoftwareGl && this.settings.targetFps > 0) {
+      const minMs = 1000 / this.settings.targetFps - 1.5;
+      if (now - this.lastRenderMs < minMs) {
+        this.scheduleNextTick();
+        return;
+      }
+    }
+    this.lastRenderMs = now;
+
     const rawDt = Math.min(0.05, Math.max(0.001, (now - this.lastFrameMs) / 1000));
     this.lastFrameMs = now;
     this.elapsedSec += rawDt;
 
     this.fpsSamples++;
     this.fpsTimer += rawDt;
-    if (this.fpsTimer >= 0.45) {
+    if (this.fpsTimer >= 0.4) {
       this.currentFps = Math.round(this.fpsSamples / this.fpsTimer);
       this.fpsSamples = 0;
       this.fpsTimer = 0;
@@ -871,13 +996,13 @@ export class CrashSimulatorEngine {
       this.updateCamera(0);
     }
 
-    this.keyLight.target.position.set(this.player.x, 0, this.player.z);
+    this.keyLight.target.position.set(this.player.x, this.player.y, this.player.z);
     this.keyLight.position.set(
       this.player.x + (this.settings.timeOfDay === 'evening' ? 210 : this.settings.timeOfDay === 'night' ? -90 : 160),
-      this.settings.timeOfDay === 'evening' ? 54 : 210,
+      this.player.y + (this.settings.timeOfDay === 'evening' ? 54 : 210),
       this.player.z + (this.settings.timeOfDay === 'night' ? -60 : 120),
     );
-    this.world.skyMesh.position.set(this.player.x, 0, this.player.z);
+    this.world.skyMesh.position.set(this.player.x, this.player.y, this.player.z);
 
     this.renderer.render(this.scene, this.camera);
 
@@ -911,6 +1036,9 @@ export class CrashSimulatorEngine {
       const pt = sampleTrackAt(this.track, t.trackS);
       t.x = pt.x + pt.nx * t.laneRel;
       t.z = pt.z + pt.nz * t.laneRel;
+      t.y = trackOffsetY(pt, t.laneRel);
+      t.pitch = Math.atan(pt.slope);
+      t.bank = pt.bank;
       t.yaw = pt.heading;
       t.wheelSpin += (t.cruiseSpeed * dt * 0.55) / t.spec.wheelR;
       this.syncBodyTransforms(t, false);
@@ -922,10 +1050,10 @@ export class CrashSimulatorEngine {
     const sway = Math.sin(this.elapsedSec * 0.22) * 14;
     this.camera.position.set(
       focus.x + focus.nx * (sway + 4) - focus.tx * 22,
-      8.8 + Math.cos(this.elapsedSec * 0.3) * 1.6,
+      focus.y + 8.8 + Math.cos(this.elapsedSec * 0.3) * 1.6,
       focus.z + focus.nz * (sway + 4) - focus.tz * 22,
     );
-    this.camera.lookAt(lookPt.x, 2.4, lookPt.z);
+    this.camera.lookAt(lookPt.x, lookPt.y + 2.4, lookPt.z);
   }
 
   private stepSimulation(dt: number) {
@@ -1064,7 +1192,9 @@ export class CrashSimulatorEngine {
     }
 
     const drag = 0.00052 * vFwd * Math.abs(vFwd) + 0.22 * vFwd;
-    let newVFwd = vFwd + (accel - drag) * dt;
+    // Real slope gravity resistance (+ uphill slows down, - downhill accelerates!)
+    const slopeGravity = -9.81 * proj.point.slope;
+    let newVFwd = vFwd + (accel + slopeGravity - drag) * dt;
     if (brake > 0 && Math.abs(vFwd) < 0.8 && gas === 0) newVFwd = 0;
     if (newVFwd < -14) newVFwd = -14;
 
@@ -1084,6 +1214,11 @@ export class CrashSimulatorEngine {
 
     p.x += p.vx * dt;
     p.z += p.vz * dt;
+    const postProj = sampleTrackAt(this.track, p.trackS);
+    const targetY = trackOffsetY(postProj, p.trackOffset);
+    p.y += (targetY - p.y) * (1 - Math.exp(-18 * dt));
+    p.pitch += (Math.atan(postProj.slope) - p.pitch) * (1 - Math.exp(-12 * dt));
+    p.bank += (postProj.bank - p.bank) * (1 - Math.exp(-12 * dt));
     p.wheelSpin += (newVFwd * dt) / p.spec.wheelR;
     p.braking = brake > 0.2 || aebActive || this.mcbLatched;
 
@@ -1221,10 +1356,34 @@ export class CrashSimulatorEngine {
 
   private stepTraffic(dt: number) {
     const n = this.traffic.length;
+    const preventPileup = this.settings.pileupPrevention;
+    const isLocal = this.track.roadKind === 'local';
+    const p = this.player;
+
+    const isLaneOpen = (car: SimCar, laneCandidate: number, frontClear: number, rearClear: number): boolean => {
+      for (let k = 0; k < n; k++) {
+        const o = this.traffic[k];
+        if (o === car) continue;
+        if (Math.abs(o.trackOffset - laneCandidate) > 2.3) continue;
+        const ds = signedArcDelta(car.trackS, o.trackS, this.track.totalLength, this.track.closed);
+        if (ds > -rearClear && ds < frontClear) return false;
+      }
+      // Also respect player vehicle
+      if (Math.abs(p.trackOffset - laneCandidate) < 2.4) {
+        const pds = signedArcDelta(car.trackS, p.trackS, this.track.totalLength, this.track.closed);
+        if (pds > -rearClear && pds < frontClear) return false;
+      }
+      return true;
+    };
+
     for (let i = 0; i < n; i++) {
       const t = this.traffic[i];
+      if (t.laneChangeCooldown > 0) t.laneChangeCooldown -= dt;
+
       if (t.aiPauseTimer > 0) {
         t.aiPauseTimer -= dt;
+        t.hazardOn = true;
+        t.crashed = true;
         t.vx *= Math.exp(-2.8 * dt);
         t.vz *= Math.exp(-2.8 * dt);
         t.yawVel *= Math.exp(-3.2 * dt);
@@ -1236,29 +1395,113 @@ export class CrashSimulatorEngine {
         t.trackS = pj.s;
         t.trackOffset = pj.offset;
         t.trackIdx = pj.idx;
+        t.y = trackOffsetY(pj.point, pj.offset);
+        t.pitch = Math.atan(pj.point.slope);
+        t.bank = pj.point.bank;
         continue;
+      }
+      if (t.crashed && t.aiPauseTimer <= 0) {
+        t.crashed = false;
+        t.hazardOn = false;
       }
 
       const curPt = sampleTrackAt(this.track, t.trackS);
-      // Naturally slow down slightly on tight real-world curves
-      const curveLimit = Math.abs(curPt.curvature) > 0.002 ? Math.max(14, 28 - Math.abs(curPt.curvature) * 3200) : 99;
-      const tollDist = Math.abs(signedArcDelta(this.track.tollS, t.trackS, this.track.totalLength, this.track.closed));
-      let desired = Math.min(t.cruiseSpeed, curveLimit, tollDist < 28 ? 13 : 99);
+      const speedCap = isLocal ? 17.5 : 38;
+      const curveLimit = Math.abs(curPt.curvature) > 0.0018 ? Math.max(11, 28 - Math.abs(curPt.curvature) * 3200) : 99;
+      const tollDist = !isLocal
+        ? Math.abs(signedArcDelta(this.track.tollS, t.trackS, this.track.totalLength, this.track.closed))
+        : 999;
+      let desired = Math.min(t.cruiseSpeed, speedCap, curveLimit, tollDist < 28 ? 13 : 99);
+      // Slight speed reduction on steep climbs / caution on descents
+      desired *= Math.max(0.76, Math.min(1.08, 1 - curPt.slope * 0.65));
 
-      // Distance check against nearby ahead cars
+      let closestGap = 999;
+      let blockerSpd = desired;
+      let blockerIsWreck = false;
+      const lookAhead = preventPileup ? 88 : 30;
+
+      // Scan ahead cars in current or target lane (including player!)
+      const checkLead = (oX: number, oS: number, oOff: number, oSpd: number, isWreck: boolean) => {
+        void oX;
+        if (Math.abs(oOff - t.trackOffset) > 2.35 && Math.abs(oOff - t.targetLaneRel) > 2.35) return;
+        const ds = signedArcDelta(t.trackS, oS, this.track.totalLength, this.track.closed);
+        if (ds > 1.0 && ds < lookAhead && ds < closestGap) {
+          closestGap = ds;
+          blockerSpd = oSpd;
+          blockerIsWreck = isWreck;
+        }
+      };
+
       for (let j = 0; j < n; j++) {
         if (i === j) continue;
         const o = this.traffic[j];
-        const ds = signedArcDelta(t.trackS, o.trackS, this.track.totalLength, this.track.closed);
-        if (ds > 0 && ds < 22 && Math.abs(o.trackOffset - t.trackOffset) < 2.2) {
-          desired = Math.min(desired, Math.max(2, Math.hypot(o.vx, o.vz) - 2));
+        const oSpd = Math.hypot(o.vx, o.vz);
+        checkLead(o.x, o.trackS, o.trackOffset, oSpd, o.crashed || oSpd < 2.8);
+      }
+      const pSpd = Math.hypot(p.vx, p.vz);
+      checkLead(p.x, p.trackS, p.trackOffset, pSpd, pSpd < 2.2 || this.mcbLatched);
+
+      t.hazardOn = false;
+      const curSpd = Math.hypot(t.vx, t.vz);
+
+      if (closestGap < lookAhead) {
+        if (blockerIsWreck) {
+          if (preventPileup) {
+            // Smart pileup prevention: early emergency braking + hazard flashers + swerve lane change!
+            t.hazardOn = closestGap < 55;
+            if (closestGap < 20) desired = 0;
+            else desired = Math.min(desired, Math.max(0, (closestGap - 16) * 0.42));
+
+            if (t.laneChangeCooldown <= 0 && closestGap < 68) {
+              const candidates = LANE_CENTERS_REL.filter((l) => Math.abs(l - t.targetLaneRel) > 1.5);
+              for (const cand of candidates) {
+                if (isLaneOpen(t, cand, 24, 14)) {
+                  t.blinkerDir = cand > t.targetLaneRel ? 1 : -1;
+                  t.targetLaneRel = cand;
+                  t.laneChangeCooldown = 2.6;
+                  break;
+                }
+              }
+            }
+          } else {
+            // Pileup prevention OFF: aggressive/unaware traffic reacts too late, causing dramatic chain crashes!
+            if (closestGap < 9) desired = Math.min(desired, blockerSpd + 4);
+          }
+        } else {
+          // Normal IDM-style car following + overtaking lane change with blinker!
+          const safeGap = 11 + curSpd * 0.65;
+          if (closestGap < safeGap) {
+            desired = Math.min(desired, Math.max(0, blockerSpd - (safeGap - closestGap) * 0.45));
+          }
+          if (t.laneChangeCooldown <= 0 && curSpd > blockerSpd + 2.5 && closestGap < 38) {
+            const adj = LANE_CENTERS_REL.filter((l) => Math.abs(Math.abs(l - t.targetLaneRel) - 4.0) < 0.8);
+            const sorted = adj.sort(() => Math.random() - 0.5);
+            for (const cand of sorted) {
+              if (isLaneOpen(t, cand, 26, 16)) {
+                t.blinkerDir = cand > t.targetLaneRel ? 1 : -1;
+                t.targetLaneRel = cand;
+                t.laneChangeCooldown = 4.2 + Math.random() * 3;
+                break;
+              }
+            }
+          }
         }
       }
 
-      const curSpd = Math.hypot(t.vx, t.vz);
-      t.braking = curSpd > desired + 2.5;
-      const newSpd = curSpd + (desired - curSpd) * (1 - Math.exp(-2.1 * dt));
-      t.trackS = wrapS(t.trackS + newSpd * dt, this.track.totalLength, this.track.closed);
+      // Smooth lateral lane-change glide
+      const latErr = t.targetLaneRel - t.laneRel;
+      if (Math.abs(latErr) > 0.08) {
+        const latStep = Math.sign(latErr) * Math.min(Math.abs(latErr), dt * (blockerIsWreck && preventPileup ? 3.8 : 2.35));
+        t.laneRel += latStep;
+      } else {
+        t.laneRel = t.targetLaneRel;
+        if (!t.hazardOn) t.blinkerDir = 0;
+      }
+
+      const brakeRate = blockerIsWreck && preventPileup ? 7.8 : 2.4;
+      t.braking = curSpd > desired + 2.2 || (blockerIsWreck && preventPileup && closestGap < 35);
+      const newSpd = curSpd + (desired - curSpd) * (1 - Math.exp(-(curSpd > desired ? brakeRate : 1.75) * dt));
+      t.trackS = wrapS(t.trackS + Math.max(0, newSpd) * dt, this.track.totalLength, this.track.closed);
       if (!this.track.closed && t.trackS >= this.track.totalLength - 12) {
         t.trackS = 10;
       }
@@ -1266,12 +1509,16 @@ export class CrashSimulatorEngine {
       const nextPt = sampleTrackAt(this.track, t.trackS);
       t.x = nextPt.x + nextPt.nx * t.laneRel;
       t.z = nextPt.z + nextPt.nz * t.laneRel;
+      t.y = trackOffsetY(nextPt, t.laneRel);
+      t.pitch = Math.atan(nextPt.slope);
+      t.bank = nextPt.bank;
       t.trackOffset = t.laneRel;
       t.trackIdx = Math.floor(t.trackS / this.track.step);
-      t.yaw = nextPt.heading;
-      t.vx = nextPt.tx * newSpd;
-      t.vz = nextPt.tz * newSpd;
-      t.wheelSpin += (newSpd * dt) / t.spec.wheelR;
+      t.steer = THREE.MathUtils.clamp(latErr * 0.08, -0.25, 0.25);
+      t.yaw = nextPt.heading + THREE.MathUtils.clamp(-latErr * 0.055, -0.18, 0.18);
+      t.vx = nextPt.tx * Math.max(0, newSpd);
+      t.vz = nextPt.tz * Math.max(0, newSpd);
+      t.wheelSpin += (Math.max(0, newSpd) * dt) / t.spec.wheelR;
     }
   }
 
@@ -1677,8 +1924,9 @@ export class CrashSimulatorEngine {
 
   private syncBodyTransforms(car: SimCar, isPlayer = false) {
     const v = car.visual;
-    v.root.position.set(car.x, 0, car.z);
-    v.root.rotation.y = car.yaw;
+    v.root.position.set(car.x, car.y, car.z);
+    v.root.rotation.order = 'YXZ';
+    v.root.rotation.set(car.pitch, car.yaw, car.bank);
     v.bodyTilt.rotation.x = isPlayer ? this.suspPitch : 0;
     v.bodyTilt.rotation.z = isPlayer ? this.suspRoll : 0;
 
@@ -1694,14 +1942,16 @@ export class CrashSimulatorEngine {
 
     const isNight = this.settings.timeOfDay === 'night';
     const isEve = this.settings.timeOfDay === 'evening';
-    v.headlights.forEach((m) => (m.emissiveIntensity = isNight ? 3.4 : isEve ? 1.9 : 0.75));
-    v.taillights.forEach((m) => (m.emissiveIntensity = isNight ? 2.2 : isEve ? 1.35 : 0.55));
-    v.brakeLights.forEach((m) => (m.emissiveIntensity = car.braking ? 3.8 : 0.18));
+    v.headlights.forEach((m) => (m.emissiveIntensity = isNight ? 3.8 : isEve ? 2.1 : 0.75));
+    v.taillights.forEach((m) => (m.emissiveIntensity = isNight ? 2.4 : isEve ? 1.4 : 0.55));
+    v.brakeLights.forEach((m) => (m.emissiveIntensity = car.braking ? 4.2 : 0.18));
 
     const flash = Math.floor(this.elapsedSec * 2.5) % 2 === 0;
-    const hz = isPlayer && (this.mcbLatched || this.damage > 55);
-    v.blinkersLeft.forEach((m) => (m.emissiveIntensity = hz && flash ? 2.8 : 0));
-    v.blinkersRight.forEach((m) => (m.emissiveIntensity = hz && flash ? 2.8 : 0));
+    const hz = isPlayer ? this.mcbLatched || this.damage > 55 : car.hazardOn;
+    const bL = hz || (!isPlayer && car.blinkerDir < 0);
+    const bR = hz || (!isPlayer && car.blinkerDir > 0);
+    v.blinkersLeft.forEach((m) => (m.emissiveIntensity = bL && flash ? 3.2 : 0));
+    v.blinkersRight.forEach((m) => (m.emissiveIntensity = bR && flash ? 3.2 : 0));
 
     const sirenFlash = Math.floor(this.elapsedSec * 6.0) % 2 === 0;
     if (car.isPolice || (isPlayer && car.spec.key === 'ambulance' && this.settings.sirenOn)) {
@@ -1740,24 +1990,24 @@ export class CrashSimulatorEngine {
       const rX = Math.cos(p.yaw);
       const rZ = -Math.sin(p.yaw);
       const eyeFwd = p.spec.key === 'truck' || p.spec.key === 'bus' ? p.spec.length * 0.25 : p.spec.length * 0.02;
-      const eyeY = p.spec.groundClearance + (p.spec.key === 'truck' || p.spec.key === 'bus' ? 2.15 : p.spec.height - 0.14);
+      const eyeY = p.y + p.spec.groundClearance + (p.spec.key === 'truck' || p.spec.key === 'bus' ? 2.15 : p.spec.height - 0.14);
       this.tmpVecA.set(p.x + rX * p.spec.width * 0.18 + fwdX * eyeFwd, eyeY, p.z + rZ * p.spec.width * 0.18 + fwdZ * eyeFwd);
-      this.tmpVecB.set(this.tmpVecA.x + fwdX * 36, eyeY - 0.55, this.tmpVecA.z + fwdZ * 36);
+      this.tmpVecB.set(this.tmpVecA.x + fwdX * 36, eyeY - 0.55 + Math.sin(p.pitch) * 34, this.tmpVecA.z + fwdZ * 36);
       this.camera.position.copy(this.tmpVecA);
       this.camera.lookAt(this.tmpVecB);
     } else if (this.settings.cameraMode === 'orbit') {
       const ox = Math.sin(this.orbitAngle) * Math.cos(this.orbitPitch) * this.orbitDist;
       const oy = Math.sin(this.orbitPitch) * this.orbitDist + 1.4;
       const oz = Math.cos(this.orbitAngle) * Math.cos(this.orbitPitch) * this.orbitDist;
-      this.tmpVecA.set(p.x + ox, Math.max(0.9, oy), p.z + oz);
-      this.tmpVecB.set(p.x, p.spec.height * 0.55, p.z);
+      this.tmpVecA.set(p.x + ox, Math.max(p.y + 0.9, p.y + oy), p.z + oz);
+      this.tmpVecB.set(p.x, p.y + p.spec.height * 0.55, p.z);
       this.camera.position.lerp(this.tmpVecA, dt > 0 ? 1 - Math.exp(-10 * dt) : 1);
       this.camera.lookAt(this.tmpVecB);
     } else {
       const dist = Math.max(7.2, p.spec.length * 1.48 + spdKmh * 0.015);
       const height = Math.max(2.8, p.spec.height * 1.18 + 1.15);
-      this.tmpVecA.set(p.x - fwdX * dist, height, p.z - fwdZ * dist);
-      this.tmpVecB.set(p.x + fwdX * 14, p.spec.height * 0.58 + 0.25, p.z + fwdZ * 14);
+      this.tmpVecA.set(p.x - fwdX * dist, p.y + height - Math.sin(p.pitch) * 2.2, p.z - fwdZ * dist);
+      this.tmpVecB.set(p.x + fwdX * 14, p.y + p.spec.height * 0.58 + 0.25 + Math.sin(p.pitch) * 8, p.z + fwdZ * 14);
       const damp = dt > 0 ? 1 - Math.exp(-9.5 * dt) : 1;
       this.camPos.lerp(this.tmpVecA, damp);
       this.camLook.lerp(this.tmpVecB, damp);
@@ -1785,11 +2035,17 @@ export class CrashSimulatorEngine {
     const curveRadiusM = absCurv > 0.0005 ? Math.round(1 / absCurv) : 0;
     const tollDist = Math.abs(signedArcDelta(this.track.tollS, p.trackS, this.track.totalLength, this.track.closed));
     const zoneName =
-      tollDist < 65
-        ? '本線料金所'
-        : absCurv > 0.0024
-          ? `急カーブ R${curveRadiusM}m`
-          : '都市高速本線';
+      this.track.roadKind === 'local'
+        ? absCurv > 0.0028
+          ? `交差点カーブ R${curveRadiusM}m`
+          : '市街地一般道'
+        : tollDist < 65
+          ? '本線料金所'
+          : absCurv > 0.0024
+            ? `急カーブ R${curveRadiusM}m`
+            : '都市高速本線';
+
+    const curTrackPt = sampleTrackAt(this.track, p.trackS);
 
     this.callbacks.onHud({
       phase: this.phase,
@@ -1807,6 +2063,8 @@ export class CrashSimulatorEngine {
       distanceM: Math.round(this.distanceM),
       zoneName,
       fps: this.currentFps,
+      targetFps: this.settings.targetFps,
+      resolution: this.settings.resolution,
       alertText: this.alertTimer > 0 ? this.alertText : '',
       toastText: this.toastTimer > 0 ? this.toastText : '',
       airbagDeployed: this.airbagDeployed,
@@ -1818,30 +2076,37 @@ export class CrashSimulatorEngine {
       activeFlags: { ...this.activeFlags },
       cornerDamage: { ...this.cornerDamage },
       playerX: p.x,
+      playerY: p.y,
       playerZ: p.z,
       playerYaw: p.yaw,
+      elevationM: Math.round(curTrackPt.y * 10) / 10,
+      slopePct: Math.round(curTrackPt.slope * 1000) / 10,
       crashCount: this.crashCount,
       maxSpeedKmh: Math.round(this.maxSpeedKmh),
       courseName: this.track.name,
       courseLengthKm: Math.round((this.track.totalLength / 1000) * 10) / 10,
       courseSource: this.track.source,
+      courseKind: this.track.roadKind,
       courseClosed: this.track.closed,
       lapCount: this.lapCount,
       trafficActive: this.traffic.length,
       curveRadiusM,
+      elevationSpanM: Math.round(this.track.maxY - this.track.minY),
     });
 
     this.callbacks.onMinimap({
       playerX: p.x,
       playerZ: p.z,
       playerYaw: p.yaw,
-      traffic: this.traffic.map((t) => ({ x: t.x, z: t.z })),
+      traffic: this.traffic.map((t) => ({ x: t.x, z: t.z, isHazard: t.hazardOn || t.crashed })),
       policeActive: this.police !== null,
       policeX: this.police ? this.police.x : 0,
       policeZ: this.police ? this.police.z : 0,
       trackPoints: this.cachedMinimapOutline,
       trackClosed: this.track.closed,
       bounds: this.track.bounds,
+      minY: this.track.minY,
+      maxY: this.track.maxY,
     });
   }
 }
