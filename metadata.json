@@ -1,0 +1,6 @@
+{
+  "name": "軟質車体衝突・予防安全シミュレーター",
+  "description": "リアルな剛体・軟質ハイブリッド衝突物理と日本の高速道路・本線料金所を再現した3D車両衝突・予防安全シミュレーター。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
